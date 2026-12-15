@@ -89,7 +89,7 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
             }
         }
 
-        lock.lock(); elementMap = map; frameMap = frames; lock.unlock()
+        lock.withLock { elementMap = map; frameMap = frames }
 
         var obs = Observation(app: appName, ui: elements)
         if elements.count >= maxElements { obs.note = "truncated to \(maxElements) elements" }

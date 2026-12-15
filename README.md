@@ -53,5 +53,15 @@ to the Rust core through its environment only. See `docs/PROTOCOL.md` for all `S
 - Verified (Linux CI-like box): `cargo test` (26), `cargo clippy` clean, `swift build` + `swift test` (16),
   Swift↔Rust↔mock E2E for OpenAI and Anthropic APIs, confirm gate, interrupt.
   First action is dispatched ~165 ms into a ~390 ms LLM turn on the mock.
-- Not yet verified: macOS-only code (`AXDesktop`, `SkydiveApp`, Keychain lookup) has not been compiled
-  on a Mac, and nothing has run against the real `qwen4-35b-a3b` endpoint yet.
+- Verified on macOS 27.2 (Apple Silicon, Swift 6.4.4, Rust 1.94.1, 2026-12-16): `cargo test`, `swift build`
+  (all targets incl. `AXDesktop`, `SkydiveApp`, Keychain lookup, no warnings) + `swift test`, both stub E2Es.
+- Real `qwen4-35b-a3b` (vLLM via SSH tunnel), no prompt changes needed:
+
+  | run | effort | ok | LLM turns | avg ttft | first action | wall |
+  |---|---|---|---|---|---|---|
+  | sim Notes: write + save | `low` | ✅ | 2 | 367 ms | 607 ms | 1.57 s |
+  | sim Notes: write + save | `none` | ✅ | 4 (one action per turn) | 352 ms | ~430 ms | 2.17 s |
+  | sim Notes: delete | `low` | gated → declined ✅ | 1 | – | – | 1.0 s |
+  | real TextEdit: new doc, type text | `low` | ✅ (opened TextEdit itself) | 3 | 383 ms | 589 ms | 3.51 s |
+
+  `low` batches several actions per turn, so it finishes sooner than `none` despite reasoning tokens.
