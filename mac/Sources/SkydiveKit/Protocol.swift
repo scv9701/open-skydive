@@ -169,6 +169,8 @@ public enum HostMessage: Codable, Equatable, Sendable {
     case actionResult(ActionResult)
     case confirm(id: String, approved: Bool)
     case interrupt(text: String)
+    /// v0.2: forget the core's conversation memory; the next `start` begins fresh.
+    case reset
     case shutdown
 
     public var type: String {
@@ -178,6 +180,7 @@ public enum HostMessage: Codable, Equatable, Sendable {
         case .actionResult: return "action_result"
         case .confirm: return "confirm"
         case .interrupt: return "interrupt"
+        case .reset: return "reset"
         case .shutdown: return "shutdown"
         }
     }
@@ -201,7 +204,7 @@ public enum HostMessage: Codable, Equatable, Sendable {
             try c.encode(id, forKey: Key("id"))
             try c.encode(approved, forKey: Key("approved"))
         case .interrupt(let text): try c.encode(text, forKey: Key("text"))
-        case .shutdown: break
+        case .reset, .shutdown: break
         }
     }
 
@@ -226,6 +229,7 @@ public enum HostMessage: Codable, Equatable, Sendable {
             self = .confirm(id: try c.decode(String.self, forKey: Key("id")),
                             approved: try c.decode(Bool.self, forKey: Key("approved")))
         case "interrupt": self = .interrupt(text: try c.decode(String.self, forKey: Key("text")))
+        case "reset": self = .reset
         case "shutdown": self = .shutdown
         default:
             throw DecodingError.dataCorruptedError(forKey: Key("type"), in: c,

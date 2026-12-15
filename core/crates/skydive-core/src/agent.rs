@@ -13,7 +13,7 @@ use futures::StreamExt;
 
 use crate::llm::{LlmClient, LlmEvent, LlmStream, Prompt};
 use crate::parser::ActionParser;
-use crate::prompt::{user_message, SYSTEM_PROMPT};
+use crate::prompt::{compact_user_message, user_message, SYSTEM_PROMPT};
 use crate::protocol::{Action, ActionKind, CoreMsg, Element, HostMsg, LogLevel};
 use crate::safety;
 
@@ -46,8 +46,20 @@ enum TurnEnd {
     Shutdown,
 }
 
+/// Conversation memory kept across tasks of one agent process (multi-turn).
+#[derive(Debug, Default)]
+struct Memory {
+    /// `(compact user message, dispatched action lines)` per LLM turn, oldest first.
+    turns: VecDeque<(String, String)>,
+    /// `task => ok|failed: summary`, oldest first.
+    tasks: Vec<String>,
+}
+
+const MAX_PREVIOUS_TASKS: usize = 5;
+
 pub struct Agent {
     llm: LlmClient,
+    memory: std::sync::Mutex<Memory>,
     /// Max wait for any single host reply (observation / action_result / confirm).
     pub host_timeout: Duration,
     /// Max silence on the LLM stream (including time to first byte).
@@ -71,6 +83,7 @@ impl Agent {
     pub fn new(llm: LlmClient) -> Self {
         Agent {
             llm,
+            memory: std::sync::Mutex::new(Memory::default()),
             host_timeout: Duration::from_secs(120),
             llm_idle_timeout: Duration::from_secs(180),
         }
@@ -80,9 +93,46 @@ impl Agent {
         &self.llm
     }
 
+    /// Forget the conversation (host `reset`).
+    pub fn reset(&self) {
+        *self.memory.lock().expect("memory lock") = Memory::default();
+    }
+
+    /// Number of turns currently remembered (for tests/diagnostics).
+    pub fn memory_len(&self) -> usize {
+        self.memory.lock().expect("memory lock").turns.len()
+    }
+
+    fn remember_turn(&self, user: String, assistant: String) {
+        let keep = self.llm.config().memory_turns;
+        let mut m = self.memory.lock().expect("memory lock");
+        m.turns.push_back((user, assistant));
+        while m.turns.len() > keep {
+            m.turns.pop_front();
+        }
+    }
+
     /// Run one task to completion. Errors are transport (Io) failures only;
     /// LLM failures are reported to the host as `error` + `finished{ok:false}`.
+    /// Earlier tasks of this agent stay in the conversation memory until [`Agent::reset`].
     pub async fn run_task<I: Io>(&self, io: &mut I, task: &str) -> anyhow::Result<RunOutcome> {
+        let out = self.run_task_inner(io, task).await?;
+        if let RunOutcome::Finished { ok, summary, .. } = &out {
+            let mut m = self.memory.lock().expect("memory lock");
+            let one_line: String = task.trim().replace('\n', " ").chars().take(200).collect();
+            m.tasks.push(format!(
+                "{one_line} => {}: {summary}",
+                if *ok { "ok" } else { "failed" }
+            ));
+            let n = m.tasks.len();
+            if n > MAX_PREVIOUS_TASKS {
+                m.tasks.drain(..n - MAX_PREVIOUS_TASKS);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn run_task_inner<I: Io>(&self, io: &mut I, task: &str) -> anyhow::Result<RunOutcome> {
         let max_steps = self.llm.config().max_steps;
         let mut task = task.trim().to_string();
         let mut history: Vec<String> = Vec::new();
@@ -137,14 +187,22 @@ impl Agent {
                 }
             };
 
+            let (past_turns, previous_tasks) = {
+                let m = self.memory.lock().expect("memory lock");
+                (m.turns.iter().cloned().collect(), m.tasks.clone())
+            };
+            let user = user_message(&task, &app, &ui, &history, note.as_deref(), &previous_tasks);
+            let compact = compact_user_message(&user, ui.len());
             let prompt = Prompt {
                 system: SYSTEM_PROMPT.to_string(),
-                user: user_message(&task, &app, &ui, &history, note.as_deref()),
+                user,
                 screenshot_png_b64: shot,
+                history: past_turns,
             };
-            let end = self
+            let (end, dispatched) = self
                 .run_turn(io, step, prompt, &ui, &mut task, &mut history)
                 .await?;
+            self.remember_turn(compact, dispatched);
             if history.len() > MAX_HISTORY {
                 history.drain(..history.len() - MAX_HISTORY);
             }
@@ -174,8 +232,12 @@ impl Agent {
         ui: &[Element],
         task: &mut String,
         history: &mut Vec<String>,
-    ) -> anyhow::Result<TurnEnd> {
+    ) -> anyhow::Result<(TurnEnd, String)> {
+        let reobserve = self.llm.config().reobserve_after_nav;
         let mut t = Turn {
+            reobserve,
+            cut_after_nav: false,
+            dispatched: Vec::new(),
             step,
             ui,
             t0: Instant::now(),
@@ -251,7 +313,10 @@ impl Agent {
                         t.cancel_stream();
                         t.llm_error = Some("LLM stream stalled (idle timeout)".into());
                     } else {
-                        return Ok(TurnEnd::Failed("timed out waiting for host reply".into()));
+                        return Ok((
+                            TurnEnd::Failed("timed out waiting for host reply".into()),
+                            t.dispatched.join("\n"),
+                        ));
                     }
                 }
                 Ev::Llm(None) => {
@@ -273,7 +338,9 @@ impl Agent {
                         t.on_parsed(io, a).await?;
                     }
                 }
-                Ev::Host(None) | Ev::Host(Some(HostMsg::Shutdown)) => return Ok(TurnEnd::Shutdown),
+                Ev::Host(None) | Ev::Host(Some(HostMsg::Shutdown)) => {
+                    return Ok((TurnEnd::Shutdown, t.dispatched.join("\n")))
+                }
                 Ev::Host(Some(HostMsg::ActionResult { id, ok, error })) => {
                     if let Some(a) = t.in_flight.remove(&id) {
                         let line = if ok {
@@ -325,36 +392,53 @@ impl Agent {
             }
         }
 
-        if let Some(e) = t.llm_error {
-            return Ok(TurnEnd::Failed(e));
+        let dispatched = t.dispatched.join("\n");
+        if t.cut_after_nav && t.terminal.is_none() && !t.interrupted {
+            history.push(
+                "(batch cut after a screen-changing action; plan the rest from the new UI)".into(),
+            );
         }
-        if let Some(d) = t.declined {
-            return Ok(TurnEnd::Declined(d));
+        Ok((t.finish_end(history), dispatched))
+    }
+}
+
+impl Turn<'_> {
+    fn finish_end(self, history: &mut Vec<String>) -> TurnEnd {
+        if let Some(e) = self.llm_error {
+            return TurnEnd::Failed(e);
         }
-        if t.interrupted {
-            return Ok(TurnEnd::Continue);
+        if let Some(d) = self.declined {
+            return TurnEnd::Declined(d);
         }
-        if let Some(term) = t.terminal {
-            if t.any_failed {
+        if self.interrupted {
+            return TurnEnd::Continue;
+        }
+        if let Some(term) = self.terminal {
+            if self.any_failed {
                 history.push(
                     "(terminal action ignored because an action in the same turn failed)".into(),
                 );
-                return Ok(TurnEnd::Continue);
+                return TurnEnd::Continue;
             }
-            return Ok(match term.kind {
+            return match term.kind {
                 ActionKind::Done { summary } => TurnEnd::Done(summary),
                 ActionKind::Ask { question } => TurnEnd::Ask(question),
                 _ => TurnEnd::Continue,
-            });
+            };
         }
-        if t.emitted == 0 {
+        if self.emitted == 0 {
             history.push("(previous response contained no valid action lines)".into());
         }
-        Ok(TurnEnd::Continue)
+        TurnEnd::Continue
     }
 }
 
 struct Turn<'a> {
+    reobserve: bool,
+    /// The stream was cut after a screen-changing action.
+    cut_after_nav: bool,
+    /// Action lines actually dispatched (and the terminal one), for conversation memory.
+    dispatched: Vec<String>,
     step: u32,
     ui: &'a [Element],
     t0: Instant,
@@ -394,17 +478,25 @@ impl Turn<'_> {
         }
         if a.is_terminal() {
             // Nothing after done/ask matters: stop generating now.
+            self.dispatched.push(a.to_json());
             self.terminal = Some(a);
             self.cancel_stream();
             return Ok(());
         }
         self.n += 1;
         let id = format!("s{}a{}", self.step, self.n);
+        let changes_screen = self.reobserve && changes_screen(&a, self.ui);
         if self.awaiting_confirm.is_some() || !self.queue.is_empty() {
             self.queue.push_back((id, a));
-            return Ok(());
+        } else {
+            self.submit(io, id, a).await?;
         }
-        self.submit(io, id, a).await
+        if changes_screen {
+            // Ids go stale once the screen changes: stop here and re-observe.
+            self.cut_after_nav = true;
+            self.cancel_stream();
+        }
+        Ok(())
     }
 
     async fn submit<I: Io>(&mut self, io: &mut I, id: String, a: Action) -> anyhow::Result<()> {
@@ -436,6 +528,7 @@ impl Turn<'_> {
             self.first_action.get_or_insert_with(|| ms(self.t0));
             self.emitted += 1;
         }
+        self.dispatched.push(a.to_json());
         io.send(CoreMsg::Action {
             id: id.clone(),
             step: self.step,
@@ -454,6 +547,41 @@ impl Turn<'_> {
             self.submit(io, id, a).await?;
         }
         Ok(())
+    }
+}
+
+/// Heuristic: will this action change what is on screen (so element ids go stale)?
+pub fn changes_screen(a: &Action, ui: &[Element]) -> bool {
+    match &a.kind {
+        ActionKind::Click { target } => {
+            let role = ui
+                .iter()
+                .find(|e| &e.id == target)
+                .map(|e| e.role.to_lowercase())
+                .unwrap_or_default();
+            !matches!(
+                role.as_str(),
+                "textfield"
+                    | "textarea"
+                    | "searchfield"
+                    | "combobox"
+                    | "checkbox"
+                    | "radiobutton"
+                    | "statictext"
+                    | "axtextfield"
+                    | "axtextarea"
+            )
+        }
+        ActionKind::OpenApp { .. } | ActionKind::Scroll { .. } => true,
+        ActionKind::Key { keys } => {
+            let k = keys.to_lowercase();
+            k.contains("enter")
+                || k.contains("return")
+                || k.contains("cmd+[")
+                || k.contains("cmd+]")
+        }
+        ActionKind::Type { text } => text.ends_with('\n'),
+        ActionKind::Wait { .. } | ActionKind::Done { .. } | ActionKind::Ask { .. } => false,
     }
 }
 

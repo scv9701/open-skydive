@@ -10,6 +10,100 @@ pub enum Rule {
     Delete,
     Done,
     WriteAndSave,
+    /// Switch to the app the task needs.
+    OpenApp,
+    /// Browser task: (naively) batch all remaining navigation steps.
+    Navigate,
+}
+
+/// Entry names of the simulated Browser tree (docs/PROTOCOL.md).
+pub const BROWSER_NAMES: &[&str] = &[
+    "README.md",
+    "core",
+    "mac",
+    "docs",
+    "scripts",
+    "Cargo.toml",
+    "crates",
+    "Package.swift",
+    "Sources",
+    "ARCHITECTURE.md",
+    "PROTOCOL.md",
+    "RESEARCH.md",
+    "e2e.sh",
+    "run-local-llm.sh",
+    "build-app.sh",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    Open(String),
+    Back,
+}
+
+fn ascii_word(c: Option<char>) -> bool {
+    c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+}
+
+/// Ordered navigation steps mentioned in a task (entry names => open, 뒤로/back/돌아가 => back).
+pub fn browser_steps(task: &str) -> Vec<Step> {
+    let lower = task.to_lowercase();
+    let mut found: Vec<(usize, Step)> = Vec::new();
+    for name in BROWSER_NAMES {
+        let mut needles = vec![name.to_lowercase()];
+        if let Some(stem) = name.strip_suffix(".md") {
+            needles.push(stem.to_lowercase());
+        }
+        let mut taken: Vec<usize> = Vec::new();
+        for n in needles {
+            for (pos, _) in lower.match_indices(&n) {
+                let before = lower[..pos].chars().next_back();
+                let after = lower[pos + n.len()..].chars().next();
+                // `README` must not also match inside `README.md` twice.
+                let after_ok = !ascii_word(after)
+                    || (after == Some('.')
+                        && !n.contains('.')
+                        && !lower[pos + n.len()..].starts_with(".md"));
+                if !ascii_word(before) && after_ok && !taken.contains(&pos) {
+                    taken.push(pos);
+                    found.push((pos, Step::Open(name.to_string())));
+                }
+            }
+        }
+    }
+    for kw in ["뒤로", "back", "돌아가"] {
+        for (pos, _) in lower.match_indices(kw) {
+            if !found
+                .iter()
+                .any(|(p, s)| *s == Step::Back && p.abs_diff(pos) < 12)
+            {
+                found.push((pos, Step::Back));
+            }
+        }
+    }
+    found.sort_by_key(|(p, _)| *p);
+    found.into_iter().map(|(_, s)| s).collect()
+}
+
+/// Content of the last `<history>...</history>`.
+pub fn last_history(text: &str) -> &str {
+    let Some(start) = text.rfind("<history>").map(|i| i + "<history>".len()) else {
+        return "";
+    };
+    let end = text[start..]
+        .find("</history>")
+        .map_or(text.len(), |i| i + start);
+    &text[start..end]
+}
+
+fn is_browser_task(task: &str) -> bool {
+    let l = task.to_lowercase();
+    let notesy = quoted_text(task).is_some() || l.contains("메모") || l.contains("note");
+    !notesy
+        && (!browser_steps(task).is_empty()
+            || ["폴더", "folder", "파일", "file", "열어", "open"]
+                .iter()
+                .any(|k| l.contains(k)))
 }
 
 /// Concatenate all text content of an OpenAI or Anthropic request body, in order.
@@ -110,7 +204,67 @@ fn find_id(ui: &[Value], pred: impl Fn(&Value) -> bool, fallback: &str) -> Strin
 /// prompt containing the core's framing.
 pub fn respond(prompt: &str) -> (Rule, String) {
     let task = last_task(prompt).unwrap_or("");
-    let ui = last_ui(prompt).map(|(_, ui)| ui).unwrap_or_default();
+    let (app, ui) = last_ui(prompt).unwrap_or_default();
+    let (rule, lines) = if is_browser_task(task) {
+        browser(task, &app, &ui, last_history(prompt))
+    } else if !app.is_empty() && !app.eq_ignore_ascii_case("notes") {
+        (
+            Rule::OpenApp,
+            vec![json!({"action":"open_app","name":"Notes"})],
+        )
+    } else {
+        notes(task, &ui)
+    };
+    let mut out = String::new();
+    for l in lines {
+        out.push_str(&l.to_string());
+        out.push('\n');
+    }
+    (rule, out)
+}
+
+fn browser(task: &str, app: &str, ui: &[Value], history: &str) -> (Rule, Vec<Value>) {
+    if !app.eq_ignore_ascii_case("browser") {
+        return (
+            Rule::OpenApp,
+            vec![json!({"action":"open_app","name":"Browser"})],
+        );
+    }
+    let steps = browser_steps(task);
+    let progress = history
+        .lines()
+        .filter(|l| l.contains("\"action\":\"click\"") && l.trim_end().ends_with("-> ok"))
+        .count();
+    if progress >= steps.len() {
+        let path = ui
+            .iter()
+            .find(|e| s(e, "label") == "path")
+            .map(|e| s(e, "value"))
+            .unwrap_or("?");
+        return (
+            Rule::Done,
+            vec![json!({"action":"done","summary":format!("Browser at {path}")})],
+        );
+    }
+    let mut lines = Vec::new();
+    for step in &steps[progress..] {
+        let id = match step {
+            Step::Back => ui.iter().find(|e| s(e, "label") == "Back"),
+            Step::Open(name) => ui
+                .iter()
+                .find(|e| s(e, "role") == "link" && s(e, "label").eq_ignore_ascii_case(name)),
+        };
+        if let Some(e) = id {
+            lines.push(json!({"action":"click","target":s(e, "id")}));
+        }
+    }
+    if lines.is_empty() {
+        lines.push(json!({"action":"ask","question":"I can't find the next item on this screen."}));
+    }
+    (Rule::Navigate, lines)
+}
+
+fn notes(task: &str, ui: &[Value]) -> (Rule, Vec<Value>) {
     let status = ui
         .iter()
         .find(|e| s(e, "label").eq_ignore_ascii_case("status"))
@@ -119,17 +273,25 @@ pub fn respond(prompt: &str) -> (Rule, String) {
     let task_l = task.to_lowercase();
     let wants_delete = task_l.contains("delete") || task.contains("삭제");
 
+    let field_value = ui
+        .iter()
+        .find(|e| matches!(s(e, "role"), "textfield" | "textarea"))
+        .map(|e| s(e, "value").to_string())
+        .unwrap_or_default();
+    let wanted = quoted_text(task).unwrap_or_else(|| DEFAULT_TEXT.to_string());
     let lines: Vec<Value>;
     let rule;
     if wants_delete && status != "deleted" {
         rule = Rule::Delete;
         let id = find_id(
-            &ui,
+            ui,
             |e| s(e, "label").to_lowercase().contains("delete"),
             "e4",
         );
         lines = vec![json!({"action":"click","target":id,"irreversible":true})];
-    } else if status == "saved" || status == "deleted" {
+    } else if (wants_delete && status == "deleted")
+        || (!wants_delete && status == "saved" && field_value.contains(&wanted))
+    {
         rule = Rule::Done;
         let summary = if status == "saved" {
             let text = ui
@@ -145,24 +307,18 @@ pub fn respond(prompt: &str) -> (Rule, String) {
     } else {
         rule = Rule::WriteAndSave;
         let field = find_id(
-            &ui,
+            ui,
             |e| matches!(s(e, "role"), "textfield" | "textarea") || s(e, "label") == "Note body",
             "e2",
         );
-        let save = find_id(&ui, |e| s(e, "label").eq_ignore_ascii_case("save"), "e3");
-        let text = quoted_text(task).unwrap_or_else(|| DEFAULT_TEXT.to_string());
+        let save = find_id(ui, |e| s(e, "label").eq_ignore_ascii_case("save"), "e3");
         lines = vec![
             json!({"action":"click","target":field}),
-            json!({"action":"type","text":text}),
+            json!({"action":"type","text":wanted}),
             json!({"action":"click","target":save}),
         ];
     }
-    let mut out = String::new();
-    for l in lines {
-        out.push_str(&l.to_string());
-        out.push('\n');
-    }
-    (rule, out)
+    (rule, lines)
 }
 
 /// Split into chunks of 4..=8 chars (deterministic), never inside a char.
@@ -251,6 +407,38 @@ mod tests {
         let (r, out) = respond(&prompt("write 'x'", "saved", "x"));
         assert_eq!(r, Rule::Done);
         assert!(lines(&out)[0]["summary"].as_str().unwrap().contains('x'));
+    }
+
+    #[test]
+    fn browser_steps_and_policy() {
+        use Step::*;
+        assert_eq!(
+            browser_steps("README 열고 뒤로 가서 mac 폴더 열어줘"),
+            vec![Open("README.md".into()), Back, Open("mac".into())]
+        );
+        assert_eq!(
+            browser_steps("open README.md"),
+            vec![Open("README.md".into())]
+        );
+        assert_eq!(browser_steps("scroll a bit"), vec![]);
+        // not in the browser yet
+        let p = "<task>README 열어줘</task>\n<ui app=\"Notes\">[]</ui>\n<history></history>";
+        assert_eq!(respond(p).0, Rule::OpenApp);
+        let root = json!([
+            {"id":"e1","role":"window","label":"open-skydive — /"},
+            {"id":"e2","role":"button","label":"Back"},
+            {"id":"e3","role":"statictext","label":"path","value":"/"},
+            {"id":"e4","role":"link","label":"README.md"},
+            {"id":"e6","role":"link","label":"mac"}
+        ]);
+        let p = format!("<task>README 열고 뒤로 가서 mac 폴더 열어줘</task>\n<ui app=\"Browser\">{root}</ui>\n<history></history>");
+        let (r, out) = respond(&p);
+        assert_eq!(r, Rule::Navigate);
+        // naive batch of all three steps
+        assert_eq!(lines(&out).len(), 3);
+        let h = "{\"action\":\"click\",\"target\":\"e4\"} -> ok\n{\"action\":\"click\",\"target\":\"e22\"} -> ok\n{\"action\":\"click\",\"target\":\"e46\"} -> ok";
+        let p = format!("<task>README 열고 뒤로 가서 mac 폴더 열어줘</task>\n<ui app=\"Browser\">{root}</ui>\n<history>{h}</history>");
+        assert_eq!(respond(&p).0, Rule::Done);
     }
 
     #[test]

@@ -83,7 +83,15 @@ final class ProtocolTests: XCTestCase {
         try roundTrip(HostMessage.actionResult(ActionResult(id: "s1a2", ok: true)))
         try roundTrip(HostMessage.confirm(id: "s1a1", approved: false))
         try roundTrip(HostMessage.interrupt(text: "no, write it in English"))
+        try roundTrip(HostMessage.reset)
         try roundTrip(HostMessage.shutdown)
+    }
+
+    func testResetMessage() throws {
+        let data = try NDJSON.line(HostMessage.reset)
+        XCTAssertEqual(String(decoding: data, as: UTF8.self), "{\"type\":\"reset\"}\n")
+        XCTAssertEqual(try NDJSON.decode(HostMessage.self, from: #"{"type":"reset"}"#), .reset)
+        XCTAssertEqual(HostMessage.reset.type, "reset")
     }
 
     // MARK: Core -> Host

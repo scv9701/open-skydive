@@ -10,7 +10,9 @@ import Darwin
 #endif
 
 struct Options {
-    var task: String?
+    /// Run in order on the same agent process (multi-turn follow-ups).
+    var tasks: [String] = []
+    var interactive = false
     var sim = false
     var yes = false
     var agentPath: String?
@@ -21,9 +23,12 @@ struct Options {
 }
 
 let usage = """
-usage: skydive (--task "..." | --voice | --voice-file PATH) [--sim] [--yes] [--agent-path PATH] [--screenshot]
+usage: skydive (--task "..." [--task "..."]... | --voice | --voice-file PATH | --interactive)
+               [--sim] [--yes] [--agent-path PATH] [--screenshot]
 
-  --task TEXT        what to do
+  --task TEXT        what to do; repeat for follow-ups, run in order in one conversation
+  --interactive, -i  after the --task(s), read more commands from stdin, one per line, in the
+                     same conversation (empty line or EOF ends; `/reset` forgets the conversation)
   --voice            (macOS) listen on the microphone once and run what was said
   --voice-file PATH  (macOS) transcribe an audio file and run it (testing)
   --locale ID        speech locale (default ko-KR)
@@ -48,7 +53,8 @@ func parseArgs(_ args: [String]) -> Options {
     while i < args.count {
         let a = args[i]
         switch a {
-        case "--task", "-t": o.task = value()
+        case "--task", "-t": o.tasks.append(value())
+        case "--interactive", "-i": o.interactive = true
         case "--sim": o.sim = true
         case "--yes", "-y": o.yes = true
         case "--agent-path": o.agentPath = value()
@@ -58,7 +64,7 @@ func parseArgs(_ args: [String]) -> Options {
         case "--locale": o.locale = value()
         case "--help", "-h": print(usage); exit(0)
         default:
-            if a.hasPrefix("--task=") { o.task = String(a.dropFirst(7)) }
+            if a.hasPrefix("--task=") { o.tasks.append(String(a.dropFirst(7))) }
             else if a.hasPrefix("--agent-path=") { o.agentPath = String(a.dropFirst(13)) }
             else { fail("unknown argument \(a)") }
         }
@@ -119,18 +125,22 @@ struct SkydiveCLI {
     static func main() async {
         let opts = parseArgs(CommandLine.arguments)
         var speechEnd: Date?
-        var task = opts.task ?? ""
+        var tasks = opts.tasks.filter { !$0.isEmpty }
         #if os(macOS)
         if opts.voice || opts.voiceFile != nil {
             do {
-                (task, speechEnd) = try await voiceTask(opts)
+                let (spoken, end) = try await voiceTask(opts)
+                speechEnd = end
+                tasks.insert(spoken, at: 0) // first, so "end of speech -> first action" is measured on it
             } catch {
                 out(red("voice: \(error)"))
                 exit(1)
             }
         }
         #endif
-        guard !task.isEmpty else { fail("--task (or --voice / --voice-file) is required") }
+        guard !tasks.isEmpty || opts.interactive else {
+            fail("--task (or --voice / --voice-file / --interactive) is required")
+        }
         let speechEndAt = speechEnd
         guard let agentURL = resolveAgentPath(opts.agentPath) else {
             fail("skydive-agent not found (build core/ with `cargo build`, or pass --agent-path / SKYDIVE_AGENT_PATH)")
@@ -156,10 +166,11 @@ struct SkydiveCLI {
         }
 
         let config = LLMConfig.resolve()
-        out(bold("open-skydive") + dim("  task: ") + task)
-        out(dim("  desktop: \(opts.sim ? "simulated Notes" : "macOS accessibility")  agent: \(agentURL.path)"))
+        out(bold("open-skydive") + dim("  tasks: \(tasks.count)\(opts.interactive ? " + interactive" : "")"))
+        out(dim("  desktop: \(opts.sim ? "simulated (Notes + Browser)" : "macOS accessibility")  agent: \(agentURL.path)"))
         out(dim("  api key: \(config.apiKeySource.map { "from \($0)" } ?? "not set (fine for mock-llm)")"))
 
+        // One agent process for every task: the core keeps the conversation per process.
         let bridge = AgentBridge(
             executableURL: agentURL,
             environment: config.childEnvironment(),
@@ -206,23 +217,62 @@ struct SkydiveCLI {
         }
 
         var exitCode: Int32 = 0
-        do {
-            let r = try await session.run(task: task)
+        var summaries: [String] = []
+        var turn = 0
+
+        /// Runs one task; returns false if the agent is gone and nothing more can run.
+        func runOne(_ task: String) async -> Bool {
+            turn += 1
             out("")
-            out(bold("finished") + "  ok=\(r.ok ? green("true") : red("false"))  steps=\(r.steps)  actions=\(r.actionsExecuted) (failed \(r.actionsFailed))  wall=\(r.elapsedMs) ms")
-            out("  summary: \(r.summary)")
-            if !r.metrics.isEmpty {
-                let ttfts = r.metrics.map(\.ttftMs)
-                let firsts = r.metrics.compactMap(\.firstActionMs)
-                let avgTTFT = ttfts.reduce(0, +) / UInt64(ttfts.count)
-                let avgFirst = firsts.isEmpty ? "-" : String(firsts.reduce(0, +) / UInt64(firsts.count))
-                out("  llm turns: \(r.metrics.count)  avg ttft: \(avgTTFT) ms  avg first action: \(avgFirst) ms")
+            out(bold("[\(turn)] task: ") + task)
+            do {
+                let r = try await session.run(task: task)
+                out(bold("[\(turn)] finished") + "  ok=\(r.ok ? green("true") : red("false"))  steps=\(r.steps)  actions=\(r.actionsExecuted) (failed \(r.actionsFailed))  wall=\(r.elapsedMs) ms")
+                out("  summary: \(r.summary)")
+                if !r.metrics.isEmpty {
+                    let ttfts = r.metrics.map(\.ttftMs)
+                    let firsts = r.metrics.compactMap(\.firstActionMs)
+                    let avgTTFT = ttfts.reduce(0, +) / UInt64(ttfts.count)
+                    let avgFirst = firsts.isEmpty ? "-" : String(firsts.reduce(0, +) / UInt64(firsts.count))
+                    out("  llm turns: \(r.metrics.count)  avg ttft: \(avgTTFT) ms  avg first action: \(avgFirst) ms")
+                }
+                if let sim { out(dim("  UI: " + (await sim.stateDescription()))) }
+                summaries.append("[\(turn)] \(r.ok ? "ok    " : "FAILED") \(task) => \(r.summary)")
+                if !r.ok { exitCode = 1 }
+                return true
+            } catch {
+                out(red("error: \(error)"))
+                summaries.append("[\(turn)] ERROR  \(task) => \(error)")
+                exitCode = 1
+                if case SessionError.agentExited = error { return false }
+                return true
             }
-            if !r.ok { exitCode = 1 }
-        } catch {
-            out(red("error: \(error)"))
-            exitCode = 1
         }
+
+        var alive = true
+        for task in tasks where alive {
+            alive = await runOne(task)
+        }
+        if opts.interactive && alive {
+            let tty = isatty(STDIN_FILENO) != 0
+            out(dim("\n  interactive: one command per line, same conversation; /reset forgets it; empty line or EOF quits"))
+            while alive {
+                if tty { printLock.withLock { print(bold("> "), terminator: ""); fflush(stdout) } }
+                guard let raw = readLine() else { break }
+                let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if line.isEmpty { break }
+                if !tty { out(bold("> ") + line) }
+                if line == "/reset" {
+                    do { try session.reset(); out(dim("  conversation reset")) } catch { out(red("reset failed: \(error)")) }
+                    continue
+                }
+                alive = await runOne(line)
+            }
+        }
+
+        out("")
+        out(bold("summary") + dim("  (\(summaries.count) task\(summaries.count == 1 ? "" : "s") on one agent process)"))
+        for line in summaries { out("  " + line) }
         if let sim {
             out("  final UI: " + (await sim.stateDescription()))
         }

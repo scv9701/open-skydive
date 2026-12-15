@@ -16,9 +16,10 @@ struct Args {
     /// Run against the built-in simulated Notes desktop instead of stdio.
     #[arg(long)]
     sim: bool,
-    /// Task to run (required with --sim).
+    /// Task to run (required with --sim). Repeat for follow-up commands in the same
+    /// conversation (multi-turn), e.g. --task "README 열어줘" --task "뒤로 가서 mac 열어줘".
     #[arg(long, requires = "sim")]
-    task: Option<String>,
+    task: Vec<String>,
     /// --sim: answer confirm_request with approved=false (default: approve).
     #[arg(long, requires = "sim")]
     deny: bool,
@@ -106,6 +107,12 @@ async fn run_bridge() -> anyhow::Result<bool> {
                     }
                 }
             }
+            Some(HostMsg::Reset) => {
+                agent.reset();
+                eprintln!("[skydive-agent] conversation reset");
+                io.send(CoreMsg::log(LogLevel::Info, "conversation reset"))
+                    .await?;
+            }
             Some(other) => {
                 io.send(CoreMsg::log(
                     LogLevel::Debug,
@@ -118,9 +125,9 @@ async fn run_bridge() -> anyhow::Result<bool> {
 }
 
 async fn run_sim(args: Args) -> anyhow::Result<bool> {
-    let Some(task) = args.task else {
+    if args.task.is_empty() {
         anyhow::bail!("--sim requires --task \"...\"");
-    };
+    }
     let agent = make_agent()?;
     let mut io = SimIo::new(!args.deny);
     io.echo = true;
@@ -131,10 +138,17 @@ async fn run_sim(args: Args) -> anyhow::Result<bool> {
         base_url: cfg.base_url.clone(),
     })
     .await?;
-    let outcome = agent.run_task(&mut io, &task).await?;
+    let mut results = Vec::new();
+    for task in &args.task {
+        let outcome = agent.run_task(&mut io, task).await?;
+        let shutdown = outcome == RunOutcome::Shutdown;
+        results.push((task.clone(), outcome));
+        if shutdown {
+            break;
+        }
+    }
 
     eprintln!("---- open-skydive sim summary ----");
-    eprintln!("task:    {task}");
     for e in &io.events {
         if let CoreMsg::Metrics {
             step,
@@ -159,14 +173,21 @@ async fn run_sim(args: Args) -> anyhow::Result<bool> {
         .count();
     eprintln!("confirm requests: {confirms}");
     eprintln!(
-        "note text: {:?}  status: {}",
-        io.desktop.text, io.desktop.status
+        "front app: {}  note text: {:?}  status: {}  browser path: {}",
+        io.desktop.front, io.desktop.text, io.desktop.status, io.desktop.browser.path
     );
-    Ok(match outcome {
-        RunOutcome::Finished { ok, summary, steps } => {
-            eprintln!("finished: ok={ok} steps={steps} summary={summary}");
-            ok
+    let mut all_ok = true;
+    for (task, outcome) in results {
+        match outcome {
+            RunOutcome::Finished { ok, summary, steps } => {
+                eprintln!("task {task:?}: ok={ok} steps={steps} summary={summary}");
+                all_ok &= ok;
+            }
+            RunOutcome::Shutdown => {
+                eprintln!("task {task:?}: shutdown");
+                all_ok = false;
+            }
         }
-        RunOutcome::Shutdown => false,
-    })
+    }
+    Ok(all_ok)
 }

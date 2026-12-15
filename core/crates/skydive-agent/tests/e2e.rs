@@ -195,3 +195,69 @@ async fn bad_key_reports_error() {
         .iter()
         .any(|e| matches!(e, CoreMsg::Error { message } if message.contains("401"))));
 }
+
+/// One compound command: the mock batches all steps naively; the core must cut the batch after
+/// each screen-changing click and re-observe, so no stale id is ever clicked.
+#[tokio::test]
+async fn compound_browser_command_reobserves() {
+    let url = start_mock(None).await;
+    let a = agent(url, ApiMode::OpenAi, None);
+    let mut io = SimIo::new(true);
+    let out = a
+        .run_task(&mut io, "README 열고 뒤로 가서 mac 폴더 열어줘")
+        .await
+        .unwrap();
+    assert!(
+        matches!(out, RunOutcome::Finished { ok: true, .. }),
+        "{out:?}"
+    );
+    assert_eq!(io.desktop.browser.path, "/mac");
+    // open_app + README + Back + mac, one per turn, nothing stale.
+    let targets: Vec<String> = io
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            CoreMsg::Action { action, .. } => Some(action.to_json()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(targets.len(), 4, "{targets:#?}");
+    // every turn dispatched at most one action (the naive batch was cut)
+    assert!(metrics(&io).iter().all(|m| m.3 <= 1), "{:?}", metrics(&io));
+    assert!(targets[3].contains("e46"), "{targets:#?}");
+}
+
+/// Follow-up commands keep the conversation (multi-turn across tasks) until `reset`.
+#[tokio::test]
+async fn follow_up_tasks_share_memory() {
+    let url = start_mock(None).await;
+    let a = agent(url, ApiMode::Anthropic, None);
+    let mut io = SimIo::new(true);
+    let r1 = a.run_task(&mut io, "README 열어줘").await.unwrap();
+    assert!(matches!(r1, RunOutcome::Finished { ok: true, .. }));
+    assert_eq!(io.desktop.browser.path, "/README.md");
+    let remembered = a.memory_len();
+    assert!(remembered >= 2, "turns remembered: {remembered}");
+    let r2 = a
+        .run_task(&mut io, "뒤로 가서 mac 폴더 열어줘")
+        .await
+        .unwrap();
+    assert!(
+        matches!(r2, RunOutcome::Finished { ok: true, .. }),
+        "{r2:?}"
+    );
+    assert_eq!(io.desktop.browser.path, "/mac");
+    assert!(a.memory_len() > remembered);
+    // a Notes task after Browser tasks switches back to Notes by itself
+    let r3 = a
+        .run_task(&mut io, "메모에 '다 했다' 라고 써줘")
+        .await
+        .unwrap();
+    assert!(matches!(r3, RunOutcome::Finished { ok: true, .. }));
+    assert_eq!(
+        (io.desktop.front.as_str(), io.desktop.text.as_str()),
+        ("Notes", "다 했다")
+    );
+    a.reset();
+    assert_eq!(a.memory_len(), 0);
+}

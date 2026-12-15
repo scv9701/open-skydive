@@ -7,7 +7,12 @@ pub const SYSTEM_PROMPT: &str = r#"You are open-skydive, a fast computer-use age
 Each turn you receive:
 <task>the user's goal, plus any later corrections from the user (the latest correction wins)</task>
 <ui app="AppName">[JSON array of UI elements: {"id","role","label","value"?,"frame"?,"enabled"?}]</ui>
-<history>actions already executed and their results, one per line</history>
+<history>actions already executed for this task and their results, one per line</history>
+<previous_tasks>earlier tasks in this conversation and how they ended (optional)</previous_tasks>
+
+Earlier turns of the conversation (including earlier tasks) are included as prior messages: your
+replies there show the actions that were actually executed. Use them to resolve follow-ups such as
+"then go back" or "open the other one", but always act on the CURRENT <ui>.
 
 Respond with ONLY JSON action objects, one per line, no prose, no markdown, no code fences.
 Action grammar (exact field names):
@@ -23,7 +28,11 @@ Action grammar (exact field names):
 Rules:
 - Refer to elements ONLY by the "id" values from the current <ui>; ids change between observations.
 - Batch several actions per turn when the outcome is predictable (e.g. click a field, type, click Save). They are executed immediately, in order, while you are still writing.
-- Stop the batch before any step whose result you need to see; you will get a fresh <ui> next turn.
+- Stop the batch right after any action that changes the screen (opening a link/folder/file, pressing a
+  navigation button such as Back, switching apps, pressing Enter, scrolling). Element ids change after
+  the screen changes, so plan the remaining steps from the fresh <ui> you get next turn.
+- Multi-step requests ("open X, go back, then open Y") are done one screen at a time over several turns;
+  only output done when every step of the CURRENT <task> is complete in the current <ui>.
 - Add "irreversible":true to any action that sends, deletes, purchases, pays, or cannot be undone. The user will be asked to confirm.
 - When the <ui> shows the task is complete, output {"action":"done","summary":"..."} and nothing else.
 - If the task is ambiguous or impossible, output {"action":"ask","question":"..."}.
@@ -37,6 +46,7 @@ pub fn user_message(
     ui: &[Element],
     history: &[String],
     note: Option<&str>,
+    previous_tasks: &[String],
 ) -> String {
     let ui_json = serde_json::to_string(ui).unwrap_or_else(|_| "[]".into());
     let app = app.replace('"', "'");
@@ -47,7 +57,32 @@ pub fn user_message(
     if let Some(n) = note.filter(|n| !n.is_empty()) {
         s.push_str(&format!("\n<note>{n}</note>"));
     }
+    if !previous_tasks.is_empty() {
+        s.push_str(&format!(
+            "\n<previous_tasks>{}</previous_tasks>",
+            previous_tasks.join("\n")
+        ));
+    }
     s
+}
+
+/// The same user message as stored in conversation memory: the bulky `<ui>` body is omitted
+/// (only the latest turn carries the full UI tree).
+pub fn compact_user_message(full: &str, n_elements: usize) -> String {
+    let Some(start) = full.find("<ui") else {
+        return full.to_string();
+    };
+    let Some(gt) = full[start..].find('>').map(|i| start + i + 1) else {
+        return full.to_string();
+    };
+    let Some(end) = full[gt..].find("</ui>").map(|i| gt + i) else {
+        return full.to_string();
+    };
+    format!(
+        "{}(omitted, {n_elements} elements){}",
+        &full[..gt],
+        &full[end..]
+    )
 }
 
 #[cfg(test)]
@@ -57,10 +92,16 @@ mod tests {
     #[test]
     fn framing() {
         let ui = vec![Element::new("e3", "button", "Save", None)];
-        let m = user_message("do it", "Notes", &ui, &["a -> ok".into()], None);
+        let m = user_message("do it", "Notes", &ui, &["a -> ok".into()], None, &[]);
         assert_eq!(
             m,
             "<task>do it</task>\n<ui app=\"Notes\">[{\"id\":\"e3\",\"role\":\"button\",\"label\":\"Save\"}]</ui>\n<history>a -> ok</history>"
         );
+        assert_eq!(
+            compact_user_message(&m, 1),
+            "<task>do it</task>\n<ui app=\"Notes\">(omitted, 1 elements)</ui>\n<history>a -> ok</history>"
+        );
+        let m2 = user_message("t", "B", &ui, &[], None, &["x => ok: y".into()]);
+        assert!(m2.ends_with("<previous_tasks>x => ok: y</previous_tasks>"));
     }
 }

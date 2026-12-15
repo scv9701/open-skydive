@@ -25,20 +25,29 @@ public struct SessionResult: Sendable {
 public enum SessionError: Error, CustomStringConvertible {
     case agentError(String)
     case agentExited
+    /// `run` was called while another `run` on the same session was still in progress.
+    case alreadyRunning
 
     public var description: String {
         switch self {
         case .agentError(let m): return "agent error: \(m)"
         case .agentExited: return "skydive-agent exited before finishing the task"
+        case .alreadyRunning: return "a task is already running on this session (send an interrupt instead)"
         }
     }
 }
 
-/// Drives one task against a `Desktop`:
+/// Drives tasks against a `Desktop` over one long-lived agent connection:
 /// answers `request_observation`, executes each `action` the moment it arrives (pipelined with the
 /// LLM stream on the core side), gates `confirm_request` through `confirm`, and returns on
 /// `finished` (or throws on `error` / agent exit). Actions are executed in arrival order; an id
-/// that was already executed is answered with its earlier result instead of running again.
+/// that was already executed in the current task is answered with its earlier result instead of
+/// running again.
+///
+/// Multi-turn (PROTOCOL v0.2): the core keeps one conversation per process, so call `run(task:)`
+/// again on the same session (same transport) for follow-up commands. Runs must not overlap:
+/// a second `run` while one is in progress throws `SessionError.alreadyRunning` — send
+/// `interrupt` for mid-task corrections instead. `reset()` makes the core forget the conversation.
 public final class Session: @unchecked Sendable {
     public typealias ConfirmHandler = @Sendable (_ action: Action, _ reason: String) async -> Bool
 
@@ -46,8 +55,13 @@ public final class Session: @unchecked Sendable {
     private let desktop: Desktop
     private let confirm: ConfirmHandler
     private let onEvent: @Sendable (SessionEvent) -> Void
-    private let startNs = DispatchTime.now().uptimeNanoseconds
-    /// Results of actions already executed, keyed by id, so a repeated id is never executed twice.
+    /// The single consumer of `transport.events`; an AsyncStream must not be iterated by more
+    /// than one loop, so every run continues from where the previous one stopped.
+    private var iterator: AsyncStream<AgentEvent>.AsyncIterator
+    private let lock = NSLock()
+    private var isRunning = false
+    private var runStartNs = DispatchTime.now().uptimeNanoseconds
+    /// Results of actions already executed in the current task, keyed by id (ids restart per task).
     private var executed: [String: ActionResult] = [:]
 
     public init(transport: AgentTransport,
@@ -58,22 +72,43 @@ public final class Session: @unchecked Sendable {
         self.desktop = desktop
         self.confirm = confirm
         self.onEvent = onEvent
+        self.iterator = transport.events.makeAsyncIterator()
     }
 
-    public var elapsedMs: UInt64 { (DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000 }
+    /// Milliseconds since the current (or last) run started.
+    public var elapsedMs: UInt64 {
+        (DispatchTime.now().uptimeNanoseconds - lock.withLock { runStartNs }) / 1_000_000
+    }
+
+    /// True while `run` is in progress.
+    public var running: Bool { lock.withLock { isRunning } }
 
     /// User correction mid-task. Safe to call from any thread while `run` is in progress.
     public func interrupt(_ text: String) throws {
         try transport.send(.interrupt(text: text))
     }
 
+    /// Asks the core to forget the conversation; the next `run` starts fresh. Call while idle.
+    public func reset() throws {
+        try transport.send(.reset)
+    }
+
     public func run(task: String) async throws -> SessionResult {
+        try lock.withLock {
+            guard !isRunning else { throw SessionError.alreadyRunning }
+            isRunning = true
+            runStartNs = DispatchTime.now().uptimeNanoseconds
+        }
+        defer { lock.withLock { isRunning = false } }
+        executed.removeAll()
+
         var metrics: [Metrics] = []
         var executedCount = 0, failedCount = 0
+        var agentError: String?
 
         try transport.send(.start(task: task))
 
-        for await event in transport.events {
+        while let event = await iterator.next() {
             switch event {
             case .ready(let model, let baseURL):
                 onEvent(.ready(model: model, baseURL: baseURL))
@@ -106,17 +141,22 @@ public final class Session: @unchecked Sendable {
                 onEvent(.log(level: level, message: message))
 
             case .finished(let summary, let steps, let ok):
+                if let agentError { throw SessionError.agentError(agentError) }
                 return SessionResult(summary: summary, steps: steps, ok: ok, metrics: metrics,
                                      actionsExecuted: executedCount, actionsFailed: failedCount,
                                      elapsedMs: elapsedMs)
 
             case .error(let message):
-                throw SessionError.agentError(message)
+                // The core always follows `error` with `finished`; consume it here so the next run
+                // does not see a stale `finished`.
+                if agentError == nil { agentError = message }
 
             case .unknown(let type):
                 onEvent(.unknownMessage(type: type))
             }
         }
+        // Stream ended (agent exited). Prefer the error the agent reported, if any.
+        if let agentError { throw SessionError.agentError(agentError) }
         throw SessionError.agentExited
     }
 

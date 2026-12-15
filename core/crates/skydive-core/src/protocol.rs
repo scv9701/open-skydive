@@ -128,6 +128,8 @@ pub enum HostMsg {
     Interrupt {
         text: String,
     },
+    /// Forget the conversation memory (multi-turn context across tasks).
+    Reset,
     Shutdown,
 }
 

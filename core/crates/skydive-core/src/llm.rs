@@ -27,6 +27,22 @@ pub struct Prompt {
     pub system: String,
     pub user: String,
     pub screenshot_png_b64: Option<String>,
+    /// Earlier turns `(user, assistant)`, oldest first, sent before `user` (multi-turn memory).
+    pub history: Vec<(String, String)>,
+}
+
+fn history_messages(p: &Prompt) -> Vec<Value> {
+    let mut v = Vec::new();
+    for (u, a) in &p.history {
+        v.push(json!({"role": "user", "content": u}));
+        let a = if a.trim().is_empty() {
+            "(no actions)"
+        } else {
+            a.as_str()
+        };
+        v.push(json!({"role": "assistant", "content": a}));
+    }
+    v
 }
 
 #[derive(Clone)]
@@ -71,12 +87,12 @@ impl LlmClient {
                     ]),
                     _ => json!(p.user),
                 };
+                let mut messages = vec![json!({"role": "system", "content": p.system})];
+                messages.extend(history_messages(p));
+                messages.push(json!({"role": "user", "content": user_content}));
                 let mut body = json!({
                     "model": c.model,
-                    "messages": [
-                        {"role": "system", "content": p.system},
-                        {"role": "user", "content": user_content},
-                    ],
+                    "messages": messages,
                     "stream": true,
                     "max_tokens": c.max_tokens,
                     "temperature": 0,
@@ -97,10 +113,12 @@ impl LlmClient {
                     ]),
                     _ => json!(p.user),
                 };
+                let mut messages = history_messages(p);
+                messages.push(json!({"role": "user", "content": user_content}));
                 let mut body = json!({
                     "model": c.model,
                     "system": p.system,
-                    "messages": [{"role": "user", "content": user_content}],
+                    "messages": messages,
                     "stream": true,
                     "max_tokens": c.max_tokens,
                     "temperature": 0,
@@ -325,8 +343,19 @@ mod tests {
             system: "S".into(),
             user: "U".into(),
             screenshot_png_b64: None,
+            history: vec![(
+                "U0".into(),
+                "{\"action\":\"done\",\"summary\":\"x\"}".into(),
+            )],
         };
         let b = LlmClient::new(cfg.clone()).unwrap().request_body(&p);
+        let roles: Vec<&str> = b["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, ["system", "user", "assistant", "user"]);
         assert_eq!(b["reasoning_effort"], "low");
         assert_eq!(b["stream"], true);
         assert_eq!(b["max_tokens"], 1024);
@@ -339,6 +368,7 @@ mod tests {
         cfg.api = ApiMode::Anthropic;
         let b = LlmClient::new(cfg).unwrap().request_body(&p);
         assert_eq!(b["system"], "S");
-        assert_eq!(b["messages"][0]["content"], "U");
+        assert_eq!(b["messages"][0]["content"], "U0");
+        assert_eq!(b["messages"][2]["content"], "U");
     }
 }

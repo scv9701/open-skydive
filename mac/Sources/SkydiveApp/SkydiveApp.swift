@@ -4,6 +4,11 @@
 // and it runs when you stop talking (~1.2 s of silence). Speaking while a task runs sends the
 // transcript as a mid-task correction (`interrupt`).
 //
+// Multi-turn: one skydive-agent process (and one Session) stays alive across commands, so the
+// core remembers the conversation and follow-ups ("그다음 mac 폴더 열어줘") work. "New conversation"
+// sends `reset`; Stop terminates the agent (the next command starts a fresh one); quitting shuts
+// it down.
+//
 // Launch arguments (for testing the bundled app with `open -a ... --args ...`):
 //   --task TEXT        run this task right away
 //   --voice-file PATH  transcribe this audio file and run it as the task
@@ -30,6 +35,11 @@ final class HUDModel: ObservableObject {
     private var bridge: AgentBridge?
     private var session: Session?
     private var runner: Task<Void, Never>?
+    /// Bumped on every run / Stop so a finished old runner never clears the state of a newer one.
+    private var runID = 0
+    /// Speech end of the current command, for the "end of speech -> first action" measurement.
+    private var runSpeechEnd: Date?
+    private var firstActionSeen = false
     private let voice = VoiceInput()
     private var voiceReady = false
     /// The app the user was working in before the HUD came to the front; tasks act on it.
@@ -50,6 +60,11 @@ final class HUDModel: ObservableObject {
             guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                   app.processIdentifier != me else { return }
             MainActor.assumeIsolated { self?.targetApp = app }
+        }
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.shutdownAgent() }
         }
     }
 
@@ -213,7 +228,43 @@ final class HUDModel: ObservableObject {
             append("target app: \(app.localizedName ?? "?")")
         }
 
+        guard let session = ensureSession(agent: agent) else {
+            running = false
+            finishIfAsked()
+            return
+        }
+        runSpeechEnd = speechEnd
+        speechEnd = nil
+        firstActionSeen = false
+        runID += 1
+        let myRun = runID
+        let taskText = task
+        append("task: \(taskText)")
+        runner = Task { [weak self] in
+            var agentGone = false
+            do {
+                let r = try await session.run(task: taskText)
+                self?.post("finished ok=\(r.ok): \(r.summary) (\(r.elapsedMs) ms)")
+            } catch {
+                self?.post("error: \(error)")
+                if case SessionError.agentExited = error { agentGone = true }
+            }
+            await MainActor.run {
+                guard let self, self.runID == myRun else { return }
+                if agentGone { self.dropAgent() }
+                self.running = false
+                self.finishIfAsked()
+            }
+        }
+    }
+
+    /// The long-lived agent + session; created on the first command and again after the agent died
+    /// or was stopped. Keeping it alive is what gives the core its conversation memory.
+    private func ensureSession(agent: URL) -> Session? {
+        if let session, let bridge, bridge.isRunning { return session }
+        dropAgent()
         let config = LLMConfig.resolve()
+        let keySource = config.apiKeySource ?? "none"
         let bridge = AgentBridge(executableURL: agent,
                                  environment: config.childEnvironment(),
                                  onStderr: { [weak self] in self?.post("agent| \($0)") })
@@ -228,44 +279,67 @@ final class HUDModel: ObservableObject {
                 return alert.runModal() == .alertFirstButtonReturn
             }
         }
-        let speechEnd = self.speechEnd
-        self.speechEnd = nil
-        let firstAction = OnceFlag()
         let session = Session(transport: bridge, desktop: AXDesktop(), confirm: confirm) { [weak self] ev in
             switch ev {
             case .observed(let seq, let app, let n, let at, _):
                 self?.post("[\(at) ms] observe #\(seq) \(app) (\(n) elements)")
             case .actionExecuted(_, let step, let action, let outcome, let at, _):
-                if firstAction.set(), let end = speechEnd {
-                    self?.post("end of speech -> first action: \(Int(Date().timeIntervalSince(end) * 1000)) ms")
+                let now = Date()
+                let line = "[\(at) ms] step \(step): \(action.compactDescription) \(outcome.ok ? "ok" : "FAIL \(outcome.error ?? "")")"
+                guard let model = self else { return }
+                Task { @MainActor in
+                    if !model.firstActionSeen {
+                        model.firstActionSeen = true
+                        if let end = model.runSpeechEnd {
+                            model.append("end of speech -> first action: \(Int(now.timeIntervalSince(end) * 1000)) ms")
+                        }
+                    }
+                    model.append(line)
                 }
-                self?.post("[\(at) ms] step \(step): \(action.compactDescription) \(outcome.ok ? "ok" : "FAIL \(outcome.error ?? "")")")
             case .metrics(let m):
                 self?.post("  ttft \(m.ttftMs) ms, first action \(m.firstActionMs.map(String.init) ?? "-") ms, total \(m.totalMs) ms")
             case .log(let level, let message) where level != "debug": self?.post("  \(message)")
-            case .ready(let model, _): self?.post("ready (\(model), key: \(config.apiKeySource ?? "none"))")
+            case .ready(let model, _): self?.post("ready (\(model), key: \(keySource))")
             default: break
             }
         }
+        do {
+            try bridge.start()
+        } catch {
+            append("\(error)")
+            return nil
+        }
+        append("agent started (pid \(bridge.processIdentifier)) — new conversation")
         self.bridge = bridge
         self.session = session
-        let taskText = task
-        append("task: \(taskText)")
-        runner = Task { [weak self] in
-            do {
-                try bridge.start()
-                let r = try await session.run(task: taskText)
-                self?.post("finished ok=\(r.ok): \(r.summary) (\(r.elapsedMs) ms)")
-            } catch {
-                self?.post("error: \(error)")
-            }
-            bridge.shutdown()
-            await MainActor.run {
-                self?.running = false
-                self?.session = nil
-                self?.finishIfAsked()
-            }
+        return session
+    }
+
+    /// Forgets the agent without waiting (used when it died or before replacing it).
+    private func dropAgent() {
+        bridge?.terminate()
+        bridge = nil
+        session = nil
+    }
+
+    /// Clean shutdown, e.g. on app quit.
+    func shutdownAgent() {
+        runner?.cancel()
+        bridge?.shutdown(timeout: 1)
+        bridge = nil
+        session = nil
+    }
+
+    /// Makes the core forget the conversation; the next command starts fresh.
+    func newConversation() {
+        guard !running else { return }
+        if let session, let bridge, bridge.isRunning {
+            do { try session.reset() } catch { append("reset failed: \(error)"); return }
         }
+        log.removeAll()
+        heard = ""
+        task = ""
+        append("— new conversation —")
     }
 
     private func finishIfAsked() {
@@ -273,11 +347,13 @@ final class HUDModel: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { NSApp.terminate(nil) }
     }
 
+    /// Stop = terminate the agent; the next command starts a new agent (and a new conversation).
     func stop() {
-        bridge?.terminate()
+        runID += 1
         runner?.cancel()
+        dropAgent()
         running = false
-        append("stopped")
+        append("stopped (agent terminated; the next command starts a new conversation)")
     }
 
     func sendCorrection() {
@@ -369,7 +445,13 @@ struct HUDView: View {
                     .onSubmit { model.sendCorrection() }
                 Button("Send") { model.sendCorrection() }.disabled(!model.running)
             }
-            Text(model.status).font(.caption2).foregroundColor(.secondary)
+            HStack {
+                Text(model.status).font(.caption2).foregroundColor(.secondary)
+                Spacer()
+                Button("New conversation") { model.newConversation() }
+                    .disabled(model.running)
+                    .help("Forget earlier commands (sends reset to the agent)")
+            }
         }
         .padding(12)
         .frame(minWidth: 520, minHeight: 300)

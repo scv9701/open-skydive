@@ -20,6 +20,11 @@ export SKYDIVE_AGENT_PATH="$ROOT/core/target/debug/skydive-agent"
 if command -v swift >/dev/null; then
   echo "== Swift host -> Rust core -> mock LLM (${SKYDIVE_LLM_API:-openai}) =="
   (cd "$ROOT/mac" && swift run --quiet skydive --sim --yes --task "$TASK")
+  if [[ $# -eq 0 ]]; then
+    echo "== multi-turn: compound command + follow-up on one agent process =="
+    (cd "$ROOT/mac" && swift run --quiet skydive --sim --yes \
+      --task "README 열고 뒤로 가서 mac 폴더 열어줘" --task "뒤로 가서 docs 폴더 열어줘")
+  fi
 else
   echo "swift not found; running the Rust-only sim (scripts/install-swift-linux.sh installs Swift on Linux)"
   "$SKYDIVE_AGENT_PATH" --sim --task "$TASK"

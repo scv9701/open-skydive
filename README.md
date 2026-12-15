@@ -48,6 +48,17 @@ The API key is **never** stored in the repo: it is read from the macOS Keychain
 to the Rust core through its environment only. See `docs/PROTOCOL.md` for all `SKYDIVE_*` env vars
 (`SKYDIVE_REASONING_EFFORT` defaults to `low`; `none|low|high|xhigh` are valid).
 
+## Multi-turn
+
+- **Within one command**: the core loops observe → act → observe. Right after an action that
+  changes the screen (link/button click, Back, open_app, Enter, scroll) it cuts the LLM stream and
+  re-reads the UI, so a command like "README 열고 뒤로 가서 mac 폴더 열어줘" runs one screen at a time
+  and never clicks a stale element id.
+- **Across commands**: one `skydive-agent` process keeps the conversation (last 16 turns + last 5
+  task summaries), so follow-ups like "그다음 docs 폴더 열어줘" have context. The HUD app keeps the
+  agent alive between voice commands; "New conversation" (or `/reset` in `skydive --interactive`)
+  clears it. CLI: repeat `--task`, or `--interactive`.
+
 ## Status
 
 - Verified (Linux CI-like box): `cargo test` (26), `cargo clippy` clean, `swift build` + `swift test` (16),

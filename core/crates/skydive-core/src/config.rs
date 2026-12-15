@@ -33,6 +33,10 @@ pub struct Config {
     pub max_tokens: u32,
     pub max_steps: u32,
     pub send_screenshot: bool,
+    /// Cut the LLM stream after a screen-changing action and re-observe.
+    pub reobserve_after_nav: bool,
+    /// Earlier turns (user+assistant pairs) sent as conversation context.
+    pub memory_turns: usize,
 }
 
 impl fmt::Debug for Config {
@@ -47,6 +51,8 @@ impl fmt::Debug for Config {
             .field("max_tokens", &self.max_tokens)
             .field("max_steps", &self.max_steps)
             .field("send_screenshot", &self.send_screenshot)
+            .field("reobserve_after_nav", &self.reobserve_after_nav)
+            .field("memory_turns", &self.memory_turns)
             .finish()
     }
 }
@@ -64,8 +70,10 @@ impl Default for Config {
             reasoning_effort: "low".into(),
             allow_han: false,
             max_tokens: 1024,
-            max_steps: 12,
+            max_steps: 20,
             send_screenshot: false,
+            reobserve_after_nav: true,
+            memory_turns: 16,
         }
     }
 }
@@ -110,6 +118,11 @@ impl Config {
             max_tokens: num("SKYDIVE_MAX_TOKENS", d.max_tokens)?.clamp(1, 65536),
             max_steps: num("SKYDIVE_MAX_STEPS", d.max_steps)?.max(1),
             send_screenshot: flag("SKYDIVE_SEND_SCREENSHOT"),
+            reobserve_after_nav: !matches!(
+                get("SKYDIVE_REOBSERVE_AFTER_NAV").as_deref().map(str::trim),
+                Some("0" | "false" | "no")
+            ),
+            memory_turns: num("SKYDIVE_MEMORY_TURNS", d.memory_turns as u32)? as usize,
         })
     }
 }
@@ -135,7 +148,7 @@ mod tests {
         assert_eq!(c.api, ApiMode::OpenAi);
         assert_eq!(c.reasoning_effort, "low");
         assert_eq!(c.max_tokens, 1024);
-        assert_eq!(c.max_steps, 12);
+        assert_eq!(c.max_steps, 20);
         assert!(!c.allow_han && !c.send_screenshot && c.api_key.is_none());
     }
 
