@@ -1,0 +1,57 @@
+# open-skydive
+
+OpenAI **Skydive**(실시간 computer use)를 로컬 LLM으로 흉내 내 보는 최소 PoC 목업입니다.
+Swift(macOS 호스트) + Rust(에이전트 코어) + 로컬 LLM(`qwen4-35b-a3b`, OpenAI 호환 vLLM).
+
+A minimal PoC of a Skydive-style, low-latency computer-use agent:
+**Swift** host (Accessibility tree in, CGEvent actions out) talks NDJSON over stdio to a
+**Rust** core that streams from a **local LLM** and dispatches each action the moment it is
+parsed from the stream (pipelining), with a safety gate for irreversible actions and
+mid-task interrupts.
+
+```
+┌──────────── Swift host (mac/) ────────────┐      stdio NDJSON       ┌────────── Rust core (core/) ──────────┐     HTTP SSE      ┌─────────────── LLM ───────────────┐
+│ skydive CLI / SwiftUI HUD                 │  observation ─────────▶ │ agent loop · prompt · safety gate     │ ───────────────▶ │ local vLLM qwen4-35b-a3b (pgx, SSH)│
+│ AXDesktop (AX tree, AXPress, CGEvent)     │  ◀───────── action (as  │ incremental action parser (pipelining)│ ◀─────────────── │  or mock-llm (tests, no network)   │
+│ SimulatedDesktop (Linux/tests)            │      soon as parsed)    │ OpenAI /chat/completions | /messages  │                  └────────────────────────────────────┘
+│ Keychain → env SKYDIVE_LLM_API_KEY        │  confirm / interrupt ─▶ │                                       │
+└───────────────────────────────────────────┘                         └───────────────────────────────────────┘
+```
+
+## Layout
+
+| path | what |
+|---|---|
+| `docs/PROTOCOL.md` | Swift ↔ Rust bridge contract, action grammar, sim desktop, mock policy |
+| `docs/ARCHITECTURE.md` | components, turn sequence diagram, latency budget, security |
+| `docs/RESEARCH.md` | what's known about Skydive, model/vLLM findings, next steps |
+| `core/` | Rust workspace: `skydive-core` (lib), `skydive-agent` (bin), `mock-llm` (stub server) |
+| `mac/` | Swift package: `SkydiveKit`, `SkydiveMac` (AX/CGEvent/ScreenCaptureKit), `skydive` CLI, `SkydiveApp` HUD |
+| `scripts/e2e.sh` | end-to-end run against the mock LLM (no network, no key) |
+| `scripts/run-local-llm.sh` | macOS: open the SSH tunnel, read the key from Keychain, run against the real LLM |
+
+## Quick start
+
+```bash
+# 1) E2E with the stub LLM (works on macOS or Linux)
+scripts/e2e.sh                                   # Swift → Rust → mock-llm, simulated Notes app
+SKYDIVE_LLM_API=anthropic scripts/e2e.sh "메모를 삭제해줘"   # /v1/messages + confirm gate
+
+# 2) Real local LLM on your Mac (tunnel to pgx + Keychain key)
+scripts/run-local-llm.sh --sim "메모에 '안녕 Skydive' 라고 쓰고 저장해줘"   # real LLM, simulated desktop
+scripts/run-local-llm.sh "TextEdit 새 문서에 '안녕' 이라고 써줘"            # real LLM, real desktop (needs Accessibility permission)
+pkill -f "127.0.0.1:30590:192.168.1.5:30590"                              # close the tunnel
+```
+
+The API key is **never** stored in the repo: it is read from the macOS Keychain
+(service `nas-setup · ai · qwen4-api-key`, account `ai`) or `SKYDIVE_LLM_API_KEY`, and handed
+to the Rust core through its environment only. See `docs/PROTOCOL.md` for all `SKYDIVE_*` env vars
+(`SKYDIVE_REASONING_EFFORT` defaults to `low`; `none|low|high|xhigh` are valid).
+
+## Status
+
+- Verified (Linux CI-like box): `cargo test` (26), `cargo clippy` clean, `swift build` + `swift test` (16),
+  Swift↔Rust↔mock E2E for OpenAI and Anthropic APIs, confirm gate, interrupt.
+  First action is dispatched ~165 ms into a ~390 ms LLM turn on the mock.
+- Not yet verified: macOS-only code (`AXDesktop`, `SkydiveApp`, Keychain lookup) has not been compiled
+  on a Mac, and nothing has run against the real `qwen4-35b-a3b` endpoint yet.

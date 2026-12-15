@@ -1,0 +1,15 @@
+[package]
+name = "skydive-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "open-skydive agent core: protocol, LLM streaming client, action parser, safety gate, pipelined agent loop"
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+futures.workspace = true
+tokio.workspace = true
+reqwest.workspace = true

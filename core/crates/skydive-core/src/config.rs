@@ -1,0 +1,161 @@
+//! Configuration from the environment (see the table in docs/PROTOCOL.md).
+
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiMode {
+    /// OpenAI-compatible `POST {base}/chat/completions`.
+    OpenAi,
+    /// Anthropic-compatible `POST {base}/messages`.
+    Anthropic,
+}
+
+impl ApiMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "openai" | "" => Some(ApiMode::OpenAi),
+            "anthropic" => Some(ApiMode::Anthropic),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Config {
+    pub base_url: String,
+    /// Never logged; `Debug` redacts it.
+    pub api_key: Option<String>,
+    pub model: String,
+    pub api: ApiMode,
+    /// Empty string => field omitted from the request.
+    pub reasoning_effort: String,
+    pub allow_han: bool,
+    pub max_tokens: u32,
+    pub max_steps: u32,
+    pub send_screenshot: bool,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("model", &self.model)
+            .field("api", &self.api)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("allow_han", &self.allow_han)
+            .field("max_tokens", &self.max_tokens)
+            .field("max_steps", &self.max_steps)
+            .field("send_screenshot", &self.send_screenshot)
+            .finish()
+    }
+}
+
+pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:30590/v1";
+pub const DEFAULT_MODEL: &str = "qwen4-35b-a3b";
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            base_url: DEFAULT_BASE_URL.into(),
+            api_key: None,
+            model: DEFAULT_MODEL.into(),
+            api: ApiMode::OpenAi,
+            reasoning_effort: "low".into(),
+            allow_han: false,
+            max_tokens: 1024,
+            max_steps: 12,
+            send_screenshot: false,
+        }
+    }
+}
+
+impl Config {
+    pub fn from_env() -> anyhow::Result<Self> {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    /// Testable variant of [`Config::from_env`].
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        let d = Config::default();
+        let non_empty = |k: &str| get(k).filter(|v| !v.trim().is_empty());
+        let flag = |k: &str| matches!(get(k).as_deref().map(str::trim), Some("1" | "true" | "yes"));
+        let api = match get("SKYDIVE_LLM_API") {
+            Some(v) => ApiMode::parse(&v).ok_or_else(|| {
+                anyhow::anyhow!("SKYDIVE_LLM_API must be openai or anthropic, got {v:?}")
+            })?,
+            None => d.api,
+        };
+        let num = |k: &str, def: u32| -> anyhow::Result<u32> {
+            match non_empty(k) {
+                Some(v) => v
+                    .trim()
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("{k} must be an integer")),
+                None => Ok(def),
+            }
+        };
+        Ok(Config {
+            base_url: non_empty("SKYDIVE_LLM_BASE_URL")
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .unwrap_or(d.base_url),
+            api_key: non_empty("SKYDIVE_LLM_API_KEY"),
+            model: non_empty("SKYDIVE_LLM_MODEL").unwrap_or(d.model),
+            api,
+            // Set-but-empty means "omit the field" (server default).
+            reasoning_effort: get("SKYDIVE_REASONING_EFFORT")
+                .map(|s| s.trim().to_string())
+                .unwrap_or(d.reasoning_effort),
+            allow_han: flag("SKYDIVE_ALLOW_HAN"),
+            max_tokens: num("SKYDIVE_MAX_TOKENS", d.max_tokens)?.clamp(1, 65536),
+            max_steps: num("SKYDIVE_MAX_STEPS", d.max_steps)?.max(1),
+            send_screenshot: flag("SKYDIVE_SEND_SCREENSHOT"),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn cfg(pairs: &[(&str, &str)]) -> anyhow::Result<Config> {
+        let m: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        Config::from_lookup(|k| m.get(k).cloned())
+    }
+
+    #[test]
+    fn defaults() {
+        let c = cfg(&[]).unwrap();
+        assert_eq!(c.base_url, DEFAULT_BASE_URL);
+        assert_eq!(c.model, DEFAULT_MODEL);
+        assert_eq!(c.api, ApiMode::OpenAi);
+        assert_eq!(c.reasoning_effort, "low");
+        assert_eq!(c.max_tokens, 1024);
+        assert_eq!(c.max_steps, 12);
+        assert!(!c.allow_han && !c.send_screenshot && c.api_key.is_none());
+    }
+
+    #[test]
+    fn overrides_and_redaction() {
+        let c = cfg(&[
+            ("SKYDIVE_LLM_BASE_URL", "http://x/v1/"),
+            ("SKYDIVE_LLM_API_KEY", "sk-secret"),
+            ("SKYDIVE_LLM_API", "anthropic"),
+            ("SKYDIVE_REASONING_EFFORT", ""),
+            ("SKYDIVE_ALLOW_HAN", "1"),
+            ("SKYDIVE_MAX_TOKENS", "999999"),
+        ])
+        .unwrap();
+        assert_eq!(c.base_url, "http://x/v1");
+        assert_eq!(c.api, ApiMode::Anthropic);
+        assert_eq!(c.reasoning_effort, "");
+        assert!(c.allow_han);
+        assert_eq!(c.max_tokens, 65536);
+        assert!(!format!("{c:?}").contains("sk-secret"));
+        assert!(cfg(&[("SKYDIVE_LLM_API", "gemini")]).is_err());
+    }
+}

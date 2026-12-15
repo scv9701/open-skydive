@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# End-to-end: Swift host (skydive CLI, simulated desktop) <-> Rust core <-> mock LLM.
+# No network, no real LLM, no API key needed.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+PORT="${PORT:-38590}"
+TASK="${1:-메모에 '안녕 Skydive' 라고 쓰고 저장해줘}"
+
+(cd "$ROOT/core" && cargo build --workspace --quiet)
+export MOCK_LLM_API_KEY="e2e-dummy-key"
+"$ROOT/core/target/debug/mock-llm" --host 127.0.0.1 --port "$PORT" 2>/tmp/open-skydive-mock.log &
+MOCK_PID=$!
+trap 'kill $MOCK_PID 2>/dev/null || true' EXIT
+for _ in $(seq 50); do curl -fs -H "Authorization: Bearer $MOCK_LLM_API_KEY" "http://127.0.0.1:$PORT/v1/models" >/dev/null && break; sleep 0.1; done
+
+export SKYDIVE_LLM_BASE_URL="http://127.0.0.1:$PORT/v1"
+export SKYDIVE_LLM_API_KEY="$MOCK_LLM_API_KEY"
+export SKYDIVE_AGENT_PATH="$ROOT/core/target/debug/skydive-agent"
+
+if command -v swift >/dev/null; then
+  echo "== Swift host -> Rust core -> mock LLM (${SKYDIVE_LLM_API:-openai}) =="
+  (cd "$ROOT/mac" && swift run --quiet skydive --sim --yes --task "$TASK")
+else
+  echo "swift not found; running the Rust-only sim (scripts/install-swift-linux.sh installs Swift on Linux)"
+  "$SKYDIVE_AGENT_PATH" --sim --task "$TASK"
+fi
