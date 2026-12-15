@@ -1,6 +1,18 @@
 // Floating HUD for open-skydive (macOS only). On other platforms this target just prints a notice.
+//
+// Voice: click the mic button or press ⌥Space anywhere, say the command (Korean by default),
+// and it runs when you stop talking (~1.2 s of silence). Speaking while a task runs sends the
+// transcript as a mid-task correction (`interrupt`).
+//
+// Launch arguments (for testing the bundled app with `open -a ... --args ...`):
+//   --task TEXT        run this task right away
+//   --voice-file PATH  transcribe this audio file and run it as the task
+//   --quit-when-done   quit after that task finishes
+// A task from launch arguments only runs after the user confirms it in an alert.
+// Everything shown in the log is also appended to ~/Library/Logs/OpenSkydive.log.
 #if os(macOS)
 import AppKit
+import Carbon.HIToolbox
 import SwiftUI
 import SkydiveKit
 import SkydiveMac
@@ -11,19 +23,172 @@ final class HUDModel: ObservableObject {
     @Published var correction = ""
     @Published var log: [String] = []
     @Published var running = false
+    @Published var listening = false
+    @Published var heard = ""
+    @Published var status = ""
 
     private var bridge: AgentBridge?
     private var session: Session?
     private var runner: Task<Void, Never>?
+    private let voice = VoiceInput()
+    private var voiceReady = false
+    /// The app the user was working in before the HUD came to the front; tasks act on it.
+    private var targetApp: NSRunningApplication?
+    private var speechEnd: Date?
+    private var quitWhenDone = false
+    private static let logURL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Logs/OpenSkydive.log")
+
+    init() {
+        let me = ProcessInfo.processInfo.processIdentifier
+        if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != me {
+            targetApp = front
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.processIdentifier != me else { return }
+            MainActor.assumeIsolated { self?.targetApp = app }
+        }
+    }
 
     func append(_ line: String) {
         log.append(line)
         if log.count > 500 { log.removeFirst(log.count - 500) }
+        Self.writeLog(line)
     }
 
     nonisolated func post(_ line: String) {
         Task { @MainActor in self.append(line) }
     }
+
+    private static func writeLog(_ line: String) {
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        let data = Data("\(stamp) \(line)\n".utf8)
+        if let h = try? FileHandle(forWritingTo: logURL) {
+            h.seekToEndOfFile(); h.write(data); try? h.close()
+        } else {
+            try? data.write(to: logURL)
+        }
+    }
+
+    // MARK: Startup
+
+    func onLaunch() {
+        append("open-skydive \(Bundle.main.bundleIdentifier ?? "(no bundle)")")
+        refreshStatus(promptAX: true)
+        append(status)
+        let args = CommandLine.arguments
+        func arg(_ name: String) -> String? {
+            guard let i = args.firstIndex(of: name), i + 1 < args.count else { return nil }
+            return args[i + 1]
+        }
+        quitWhenDone = args.contains("--quit-when-done")
+        if let path = arg("--voice-file") {
+            Task { await self.runVoiceFile(path) }
+        } else if let t = arg("--task") {
+            task = t
+            if confirmLaunchTask(t) { run() } else { append("launch task not confirmed; press Run to start it") }
+        }
+    }
+
+    func refreshStatus(promptAX: Bool = false) {
+        let ax = AXDesktop.isTrusted(prompt: promptAX)
+        let key = LLMConfig.resolve().apiKeySource ?? "missing"
+        let tunnel = LLMTunnel.isNeeded() ? (LLMTunnel.isUp() ? "up" : "down") : "n/a"
+        status = "Accessibility: \(ax ? "ok" : "NOT allowed")  ·  API key: \(key)  ·  tunnel: \(tunnel)  ·  speech: \(voice.supportsOnDevice ? "on-device" : "server") ko-KR"
+    }
+
+    // MARK: Voice
+
+    private func ensureVoice() async -> Bool {
+        if voiceReady { return true }
+        do {
+            try await VoiceInput.requestAuthorization()
+            voiceReady = true
+            return true
+        } catch {
+            append("voice: \(error)")
+            return false
+        }
+    }
+
+    func toggleListening() {
+        if listening { voice.stop(); return }
+        Task {
+            guard await ensureVoice() else { return }
+            heard = ""
+            do {
+                try voice.listen(onPartial: { text in
+                    Task { @MainActor in self.heard = text }
+                }, onFinal: { result in
+                    Task { @MainActor in self.voiceFinished(result) }
+                })
+                listening = true
+                NSSound(named: "Tink")?.play()
+                append(running ? "listening (correction)..." : "listening...")
+            } catch {
+                append("voice: \(error)")
+            }
+        }
+    }
+
+    private func voiceFinished(_ result: Result<String, Error>) {
+        listening = false
+        switch result {
+        case .failure(let e):
+            append("voice: \(e)")
+        case .success(let text):
+            let end = voice.lastSpeechAt ?? Date()
+            append("heard: \(text)  (final \(Int(Date().timeIntervalSince(end) * 1000)) ms after last word)")
+            handleSpoken(text, speechEnd: end)
+        }
+    }
+
+    private func handleSpoken(_ text: String, speechEnd: Date) {
+        heard = text
+        if running {
+            correction = text
+            sendCorrection()
+        } else {
+            task = text
+            self.speechEnd = speechEnd
+            run()
+        }
+    }
+
+    func runVoiceFile(_ path: String) async {
+        do {
+            try await VoiceInput.requestSpeechAuthorization()
+            let t0 = Date()
+            let text = try await voice.transcribe(file: URL(fileURLWithPath: path))
+            append("heard (file): \(text)  (\(Int(Date().timeIntervalSince(t0) * 1000)) ms to transcribe)")
+            guard confirmLaunchTask(text) else {
+                task = text
+                append("launch task not confirmed; press Run to start it")
+                return
+            }
+            handleSpoken(text, speechEnd: Date())
+        } catch {
+            append("voice file: \(error)")
+            if quitWhenDone { NSApp.terminate(nil) }
+        }
+    }
+
+    /// Tasks that arrive through launch arguments could come from any local process; since this
+    /// app holds Accessibility permission, a person must confirm them before anything runs.
+    private func confirmLaunchTask(_ text: String) -> Bool {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Run this task?"
+        alert.informativeText = "Open Skydive was launched with a task:\n\n\(text)"
+        alert.addButton(withTitle: "Run")
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    // MARK: Run
 
     func run() {
         guard !running, !task.isEmpty else { return }
@@ -31,18 +196,30 @@ final class HUDModel: ObservableObject {
             append(AXDesktop.permissionHelp)
             return
         }
-        guard let agent = Self.agentURL() else {
+        guard let agent = AgentLocator.find() else {
             append("skydive-agent not found: set SKYDIVE_AGENT_PATH or build core/")
             return
         }
-        log.removeAll()
         running = true
+        let tunnel = LLMTunnel.ensure()
+        append(tunnel.message)
+        refreshStatus()
+        guard tunnel.ok else { running = false; finishIfAsked(); return }
 
+        // Act on the app the user was in, not on this HUD.
+        let me = ProcessInfo.processInfo.processIdentifier
+        if let app = targetApp, !app.isTerminated, NSWorkspace.shared.frontmostApplication?.processIdentifier == me {
+            app.activate()
+            append("target app: \(app.localizedName ?? "?")")
+        }
+
+        let config = LLMConfig.resolve()
         let bridge = AgentBridge(executableURL: agent,
-                                 environment: LLMConfig.resolve().childEnvironment(),
+                                 environment: config.childEnvironment(),
                                  onStderr: { [weak self] in self?.post("agent| \($0)") })
         let confirm: Session.ConfirmHandler = { action, reason in
             await MainActor.run {
+                NSApp.activate(ignoringOtherApps: true)
                 let alert = NSAlert()
                 alert.messageText = "Allow irreversible action?"
                 alert.informativeText = "\(action.compactDescription)\n\n\(reason)"
@@ -51,20 +228,29 @@ final class HUDModel: ObservableObject {
                 return alert.runModal() == .alertFirstButtonReturn
             }
         }
+        let speechEnd = self.speechEnd
+        self.speechEnd = nil
+        let firstAction = OnceFlag()
         let session = Session(transport: bridge, desktop: AXDesktop(), confirm: confirm) { [weak self] ev in
             switch ev {
+            case .observed(let seq, let app, let n, let at, _):
+                self?.post("[\(at) ms] observe #\(seq) \(app) (\(n) elements)")
             case .actionExecuted(_, let step, let action, let outcome, let at, _):
+                if firstAction.set(), let end = speechEnd {
+                    self?.post("end of speech -> first action: \(Int(Date().timeIntervalSince(end) * 1000)) ms")
+                }
                 self?.post("[\(at) ms] step \(step): \(action.compactDescription) \(outcome.ok ? "ok" : "FAIL \(outcome.error ?? "")")")
             case .metrics(let m):
                 self?.post("  ttft \(m.ttftMs) ms, first action \(m.firstActionMs.map(String.init) ?? "-") ms, total \(m.totalMs) ms")
-            case .log(_, let message): self?.post("  \(message)")
-            case .ready(let model, _): self?.post("ready (\(model))")
+            case .log(let level, let message) where level != "debug": self?.post("  \(message)")
+            case .ready(let model, _): self?.post("ready (\(model), key: \(config.apiKeySource ?? "none"))")
             default: break
             }
         }
         self.bridge = bridge
         self.session = session
         let taskText = task
+        append("task: \(taskText)")
         runner = Task { [weak self] in
             do {
                 try bridge.start()
@@ -74,8 +260,17 @@ final class HUDModel: ObservableObject {
                 self?.post("error: \(error)")
             }
             bridge.shutdown()
-            await MainActor.run { self?.running = false }
+            await MainActor.run {
+                self?.running = false
+                self?.session = nil
+                self?.finishIfAsked()
+            }
         }
+    }
+
+    private func finishIfAsked() {
+        guard quitWhenDone else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { NSApp.terminate(nil) }
     }
 
     func stop() {
@@ -95,17 +290,33 @@ final class HUDModel: ObservableObject {
             append("interrupt failed: \(error)")
         }
     }
+}
 
-    static func agentURL() -> URL? {
-        if let p = ProcessInfo.processInfo.environment["SKYDIVE_AGENT_PATH"], !p.isEmpty {
-            return URL(fileURLWithPath: p)
-        }
-        let packageDir = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let dev = packageDir.appendingPathComponent("../core/target/debug/skydive-agent").standardized
-        return FileManager.default.isExecutableFile(atPath: dev.path) ? dev : nil
+// MARK: - Global hotkey (⌥Space), Carbon: needs no extra permission
+
+final class HotKey {
+    private var ref: EventHotKeyRef?
+    private var handler: EventHandlerRef?
+    private static var action: (() -> Void)?
+
+    init(keyCode: UInt32 = UInt32(kVK_Space), modifiers: UInt32 = UInt32(optionKey), action: @escaping () -> Void) {
+        HotKey.action = action
+        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
+            DispatchQueue.main.async { HotKey.action?() }
+            return noErr
+        }, 1, &spec, nil, &handler)
+        let id = EventHotKeyID(signature: OSType(0x534B5944), id: 1) // 'SKYD'
+        RegisterEventHotKey(keyCode, modifiers, id, GetApplicationEventTarget(), 0, &ref)
+    }
+
+    deinit {
+        if let ref { UnregisterEventHotKey(ref) }
+        if let handler { RemoveEventHandler(handler) }
     }
 }
+
+// MARK: - View
 
 struct HUDView: View {
     @ObservedObject var model: HUDModel
@@ -113,7 +324,15 @@ struct HUDView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                TextField("Task, e.g. write a note and save it", text: $model.task)
+                Button {
+                    model.toggleListening()
+                } label: {
+                    Image(systemName: model.listening ? "mic.fill" : "mic")
+                        .foregroundColor(model.listening ? .red : .primary)
+                        .frame(width: 18)
+                }
+                .help("Speak a command (⌥Space)")
+                TextField("Task, e.g. TextEdit 새 문서에 '안녕' 이라고 써줘", text: $model.task)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { model.run() }
                 if model.running {
@@ -122,6 +341,12 @@ struct HUDView: View {
                     Button("Run") { model.run() }.keyboardShortcut(.return, modifiers: .command)
                         .disabled(model.task.isEmpty)
                 }
+            }
+            if model.listening || !model.heard.isEmpty {
+                Text(model.listening ? "🎙 \(model.heard.isEmpty ? "듣고 있어요…" : model.heard)" : "heard: \(model.heard)")
+                    .font(.callout)
+                    .foregroundColor(model.listening ? .red : .secondary)
+                    .lineLimit(2)
             }
             ScrollViewReader { proxy in
                 ScrollView {
@@ -139,29 +364,37 @@ struct HUDView: View {
             }
             .frame(minHeight: 160)
             HStack {
-                TextField("Correction (interrupt)", text: $model.correction)
+                TextField("Correction (interrupt) — or just speak while it runs", text: $model.correction)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { model.sendCorrection() }
                 Button("Send") { model.sendCorrection() }.disabled(!model.running)
             }
+            Text(model.status).font(.caption2).foregroundColor(.secondary)
         }
         .padding(12)
-        .frame(minWidth: 460, minHeight: 280)
-        .onAppear {
-            NSApp.setActivationPolicy(.regular)
-            NSApp.activate(ignoringOtherApps: true)
-            for w in NSApp.windows { w.level = .floating }
-        }
+        .frame(minWidth: 520, minHeight: 300)
     }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }
 
 @main
 struct SkydiveApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @StateObject private var model = HUDModel()
+    @State private var hotKey: HotKey?
 
     var body: some Scene {
         WindowGroup("open-skydive") {
             HUDView(model: model)
+                .onAppear {
+                    NSApp.setActivationPolicy(.regular)
+                    for w in NSApp.windows { w.level = .floating }
+                    if hotKey == nil { hotKey = HotKey { model.toggleListening() } }
+                    model.onLaunch()
+                }
         }
     }
 }

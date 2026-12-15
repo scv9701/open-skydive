@@ -15,12 +15,18 @@ struct Options {
     var yes = false
     var agentPath: String?
     var screenshot = false
+    var voice = false
+    var voiceFile: String?
+    var locale = "ko-KR"
 }
 
 let usage = """
-usage: skydive --task "..." [--sim] [--yes] [--agent-path PATH] [--screenshot]
+usage: skydive (--task "..." | --voice | --voice-file PATH) [--sim] [--yes] [--agent-path PATH] [--screenshot]
 
-  --task TEXT        what to do (required)
+  --task TEXT        what to do
+  --voice            (macOS) listen on the microphone once and run what was said
+  --voice-file PATH  (macOS) transcribe an audio file and run it (testing)
+  --locale ID        speech locale (default ko-KR)
   --sim              use the simulated Notes desktop (default on non-macOS)
   --yes              auto-approve irreversible actions (otherwise prompt y/N)
   --agent-path PATH  skydive-agent binary (default: $SKYDIVE_AGENT_PATH,
@@ -47,6 +53,9 @@ func parseArgs(_ args: [String]) -> Options {
         case "--yes", "-y": o.yes = true
         case "--agent-path": o.agentPath = value()
         case "--screenshot": o.screenshot = true
+        case "--voice": o.voice = true
+        case "--voice-file": o.voiceFile = value()
+        case "--locale": o.locale = value()
         case "--help", "-h": print(usage); exit(0)
         default:
             if a.hasPrefix("--task=") { o.task = String(a.dropFirst(7)) }
@@ -101,25 +110,7 @@ func askYesNo(_ prompt: String) -> Bool {
 
 // MARK: - Agent path
 
-func resolveAgentPath(_ explicit: String?) -> URL? {
-    let fm = FileManager.default
-    if let p = explicit { return URL(fileURLWithPath: p) }
-    if let p = ProcessInfo.processInfo.environment["SKYDIVE_AGENT_PATH"], !p.isEmpty {
-        return URL(fileURLWithPath: p)
-    }
-    // <package dir>/../core/target/debug/skydive-agent; package dir derived from this source file.
-    let packageDir = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-    var candidates = [packageDir.appendingPathComponent("../core/target/debug/skydive-agent").standardized]
-    let cwd = URL(fileURLWithPath: fm.currentDirectoryPath)
-    candidates.append(cwd.appendingPathComponent("../core/target/debug/skydive-agent").standardized)
-    for c in candidates where fm.isExecutableFile(atPath: c.path) { return c }
-    for dir in (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":") {
-        let p = URL(fileURLWithPath: String(dir)).appendingPathComponent("skydive-agent")
-        if fm.isExecutableFile(atPath: p.path) { return p }
-    }
-    return nil
-}
+func resolveAgentPath(_ explicit: String?) -> URL? { AgentLocator.find(explicit: explicit) }
 
 // MARK: - Main
 
@@ -127,7 +118,20 @@ func resolveAgentPath(_ explicit: String?) -> URL? {
 struct SkydiveCLI {
     static func main() async {
         let opts = parseArgs(CommandLine.arguments)
-        guard let task = opts.task, !task.isEmpty else { fail("--task is required") }
+        var speechEnd: Date?
+        var task = opts.task ?? ""
+        #if os(macOS)
+        if opts.voice || opts.voiceFile != nil {
+            do {
+                (task, speechEnd) = try await voiceTask(opts)
+            } catch {
+                out(red("voice: \(error)"))
+                exit(1)
+            }
+        }
+        #endif
+        guard !task.isEmpty else { fail("--task (or --voice / --voice-file) is required") }
+        let speechEndAt = speechEnd
         guard let agentURL = resolveAgentPath(opts.agentPath) else {
             fail("skydive-agent not found (build core/ with `cargo build`, or pass --agent-path / SKYDIVE_AGENT_PATH)")
         }
@@ -172,6 +176,7 @@ struct SkydiveCLI {
             return askYesNo(yellow("  ! confirm irreversible action: \(action.compactDescription)\n    reason: \(reason)\n    approve? [y/N] "))
         }
 
+        let firstActionLogged = OnceFlag()
         let session = Session(transport: bridge, desktop: desktop, confirm: confirm) { ev in
             switch ev {
             case .ready(let model, let baseURL):
@@ -179,6 +184,9 @@ struct SkydiveCLI {
             case .observed(let seq, let app, let n, let at, let took):
                 out("\(ts(at)) \(cyan("observe")) #\(seq) app=\(app) elements=\(n) \(dim("(\(took) ms)"))")
             case .actionExecuted(_, let step, let action, let outcome, let at, let took):
+                if let end = speechEndAt, firstActionLogged.set() {
+                    out(cyan("         end of speech -> first action: \(Int(Date().timeIntervalSince(end) * 1000)) ms"))
+                }
                 let status = outcome.ok ? green("ok") : red("FAIL \(outcome.error ?? "")")
                 out("\(ts(at)) \(bold("-> step \(step)")) \(action.compactDescription)  \(status) \(dim("(\(took) ms)"))")
             case .confirmRequested(let id, _, _):
@@ -222,3 +230,30 @@ struct SkydiveCLI {
         exit(exitCode)
     }
 }
+
+#if os(macOS)
+/// Gets the task from the microphone or an audio file. Returns the text and when speech ended.
+func voiceTask(_ opts: Options) async throws -> (String, Date) {
+    let voice = VoiceInput(locale: Locale(identifier: opts.locale))
+    if let path = opts.voiceFile {
+        try await VoiceInput.requestSpeechAuthorization()
+        out(dim("  voice: transcribing \(path) (\(opts.locale), on-device: \(voice.supportsOnDevice))"))
+        let t0 = Date()
+        let text = try await voice.transcribe(file: URL(fileURLWithPath: path))
+        out(cyan("  heard: ") + text + dim("  (\(Int(Date().timeIntervalSince(t0) * 1000)) ms)"))
+        return (text, Date())
+    }
+    try await VoiceInput.requestAuthorization()
+    out(bold("  listening... ") + dim("(\(opts.locale), on-device: \(voice.supportsOnDevice); stops after \(voice.silenceTimeout)s of silence)"))
+    let text: String = try await withCheckedThrowingContinuation { c in
+        do {
+            try voice.listen(onPartial: { partial in
+                printLock.withLock { print("\r\u{1B}[2K  … \(partial)", terminator: ""); fflush(stdout) }
+            }, onFinal: { c.resume(with: $0) })
+        } catch { c.resume(throwing: error) }
+    }
+    let end = voice.lastSpeechAt ?? Date()
+    out("\r\u{1B}[2K" + cyan("  heard: ") + text + dim("  (final \(Int(Date().timeIntervalSince(end) * 1000)) ms after last word)"))
+    return (text, end)
+}
+#endif
