@@ -63,8 +63,8 @@ impl fmt::Debug for Config {
     }
 }
 
-pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:30590/v1";
-pub const DEFAULT_MODEL: &str = "qwen4-35b-a3b";
+pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com/v1";
+pub const DEFAULT_MODEL: &str = "claude-sonnet-4-5-20250514";
 
 impl Default for Config {
     fn default() -> Self {
@@ -72,10 +72,10 @@ impl Default for Config {
             base_url: DEFAULT_BASE_URL.into(),
             api_key: None,
             model: DEFAULT_MODEL.into(),
-            api: ApiMode::OpenAi,
-            reasoning_effort: "low".into(),
+            api: ApiMode::Anthropic,
+            reasoning_effort: String::new(),
             allow_han: false,
-            max_tokens: 1024,
+            max_tokens: 4096,
             max_steps: 20,
             send_screenshot: false,
             reobserve_after_nav: true,
@@ -182,9 +182,9 @@ mod tests {
         let c = cfg(&[]).unwrap();
         assert_eq!(c.base_url, DEFAULT_BASE_URL);
         assert_eq!(c.model, DEFAULT_MODEL);
-        assert_eq!(c.api, ApiMode::OpenAi);
-        assert_eq!(c.reasoning_effort, "low");
-        assert_eq!(c.max_tokens, 1024);
+        assert_eq!(c.api, ApiMode::Anthropic);
+        assert_eq!(c.reasoning_effort, "");
+        assert_eq!(c.max_tokens, 4096);
         assert_eq!(c.max_steps, 20);
         assert!(!c.allow_han && !c.send_screenshot && c.api_key.is_none());
     }

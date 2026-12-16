@@ -455,6 +455,9 @@ mod tests {
     #[test]
     fn request_bodies() {
         let mut cfg = Config::default();
+        cfg.api = ApiMode::OpenAi;
+        cfg.reasoning_effort = "low".into();
+        cfg.max_tokens = 1024;
         let p = Prompt::single(
             "S".into(),
             "U".into(),
