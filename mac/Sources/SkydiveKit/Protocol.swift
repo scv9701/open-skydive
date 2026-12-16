@@ -1,6 +1,6 @@
 import Foundation
 
-// Messages of the open-skydive bridge protocol v0 (docs/PROTOCOL.md).
+// Messages of the open-skydive bridge protocol (docs/PROTOCOL.md; v0.3 live mode: docs/LIVE.md).
 // NDJSON over stdio; `type` selects the message, `action` selects the Action.
 
 /// String-backed coding key so every message can be (de)coded through one flat container.
@@ -31,17 +31,41 @@ public struct Element: Codable, Equatable, Sendable {
     }
 }
 
+/// v0.3: a JPEG of one changed screen region, so a vision model can look at just what changed
+/// instead of a full-screen image.
+public struct Crop: Codable, Equatable, Sendable {
+    /// `[x, y, w, h]` in global screen points (top-left origin).
+    public var rect: [Double]
+    public var jpegB64: String
+
+    public init(rect: [Double], jpegB64: String) { self.rect = rect; self.jpegB64 = jpegB64 }
+
+    enum CodingKeys: String, CodingKey {
+        case rect
+        case jpegB64 = "jpeg_b64"
+    }
+}
+
 public struct Observation: Equatable, Sendable {
     public var seq: UInt64
     public var app: String
     public var ui: [Element]
     public var screenshotPngB64: String?
     public var note: String?
+    /// v0.3: screen areas (`[x, y, w, h]`, points) that changed since the previous observation.
+    /// Nil when the host cannot watch the screen; empty when it can and nothing changed.
+    public var regions: [[Double]]?
+    /// v0.3: crops of the largest changed regions (vision on and screen watching available).
+    public var crops: [Crop]?
+    /// v0.3: how long the host waited for the screen to settle (only for `settle: true` requests).
+    public var settledMs: UInt64?
 
     public init(seq: UInt64 = 0, app: String, ui: [Element],
-                screenshotPngB64: String? = nil, note: String? = nil) {
+                screenshotPngB64: String? = nil, note: String? = nil,
+                regions: [[Double]]? = nil, crops: [Crop]? = nil, settledMs: UInt64? = nil) {
         self.seq = seq; self.app = app; self.ui = ui
         self.screenshotPngB64 = screenshotPngB64; self.note = note
+        self.regions = regions; self.crops = crops; self.settledMs = settledMs
     }
 }
 
@@ -172,6 +196,12 @@ public enum HostMessage: Codable, Equatable, Sendable {
     /// v0.2: forget the core's conversation memory; the next `start` begins fresh.
     case reset
     case shutdown
+    /// v0.3 (live mode): user speech or a typed command. `final: false` only says that speech
+    /// started (the text may be partial); the core uses it to warm its cache, never as a goal.
+    case utterance(text: String, final: Bool)
+    /// v0.3 (live mode): real user input (`"mouse"` / `"keyboard"`) or the Stop button
+    /// (`"stop"`); the core pauses and dispatches nothing until the next utterance.
+    case userActivity(kind: String)
 
     public var type: String {
         switch self {
@@ -182,6 +212,8 @@ public enum HostMessage: Codable, Equatable, Sendable {
         case .interrupt: return "interrupt"
         case .reset: return "reset"
         case .shutdown: return "shutdown"
+        case .utterance: return "utterance"
+        case .userActivity: return "user_activity"
         }
     }
 
@@ -196,6 +228,9 @@ public enum HostMessage: Codable, Equatable, Sendable {
             try c.encode(o.ui, forKey: Key("ui"))
             try c.encodeIfPresent(o.screenshotPngB64, forKey: Key("screenshot_png_b64"))
             try c.encodeIfPresent(o.note, forKey: Key("note"))
+            try c.encodeIfPresent(o.regions, forKey: Key("regions"))
+            try c.encodeIfPresent(o.crops, forKey: Key("crops"))
+            try c.encodeIfPresent(o.settledMs, forKey: Key("settled_ms"))
         case .actionResult(let r):
             try c.encode(r.id, forKey: Key("id"))
             try c.encode(r.ok, forKey: Key("ok"))
@@ -204,6 +239,10 @@ public enum HostMessage: Codable, Equatable, Sendable {
             try c.encode(id, forKey: Key("id"))
             try c.encode(approved, forKey: Key("approved"))
         case .interrupt(let text): try c.encode(text, forKey: Key("text"))
+        case .utterance(let text, let isFinal):
+            try c.encode(text, forKey: Key("text"))
+            try c.encode(isFinal, forKey: Key("final"))
+        case .userActivity(let kind): try c.encode(kind, forKey: Key("kind"))
         case .reset, .shutdown: break
         }
     }
@@ -219,7 +258,10 @@ public enum HostMessage: Codable, Equatable, Sendable {
                 app: try c.decode(String.self, forKey: Key("app")),
                 ui: try c.decode([Element].self, forKey: Key("ui")),
                 screenshotPngB64: try c.decodeIfPresent(String.self, forKey: Key("screenshot_png_b64")),
-                note: try c.decodeIfPresent(String.self, forKey: Key("note"))))
+                note: try c.decodeIfPresent(String.self, forKey: Key("note")),
+                regions: try c.decodeIfPresent([[Double]].self, forKey: Key("regions")),
+                crops: try c.decodeIfPresent([Crop].self, forKey: Key("crops")),
+                settledMs: try c.decodeIfPresent(UInt64.self, forKey: Key("settled_ms"))))
         case "action_result":
             self = .actionResult(ActionResult(
                 id: try c.decode(String.self, forKey: Key("id")),
@@ -231,6 +273,10 @@ public enum HostMessage: Codable, Equatable, Sendable {
         case "interrupt": self = .interrupt(text: try c.decode(String.self, forKey: Key("text")))
         case "reset": self = .reset
         case "shutdown": self = .shutdown
+        case "utterance":
+            self = .utterance(text: try c.decode(String.self, forKey: Key("text")),
+                              final: try c.decode(Bool.self, forKey: Key("final")))
+        case "user_activity": self = .userActivity(kind: try c.decode(String.self, forKey: Key("kind")))
         default:
             throw DecodingError.dataCorruptedError(forKey: Key("type"), in: c,
                                                    debugDescription: "unknown host message type \(type)")
@@ -254,13 +300,17 @@ public struct Metrics: Equatable, Sendable {
 
 public enum AgentEvent: Codable, Equatable, Sendable {
     case ready(model: String, baseURL: String)
-    case requestObservation(seq: UInt64)
+    /// v0.3 adds `settle` (wait for the screen to stop changing first, at most `maxWaitMs`).
+    /// Both default so v0.2 call sites and messages keep working.
+    case requestObservation(seq: UInt64, settle: Bool = false, maxWaitMs: UInt64? = nil)
     case action(id: String, step: UInt32, action: Action)
     case confirmRequest(id: String, action: Action, reason: String)
     case metrics(Metrics)
     case log(level: String, message: String)
     case finished(summary: String, steps: UInt32, ok: Bool)
     case error(message: String)
+    /// v0.3 (live mode): `"idle"`, `"acting"` or `"paused"`.
+    case state(String)
     /// Forward-compatible catch-all for message types this host does not know.
     case unknown(type: String)
 
@@ -274,6 +324,7 @@ public enum AgentEvent: Codable, Equatable, Sendable {
         case .log: return "log"
         case .finished: return "finished"
         case .error: return "error"
+        case .state: return "state"
         case .unknown(let t): return t
         }
     }
@@ -284,7 +335,10 @@ public enum AgentEvent: Codable, Equatable, Sendable {
         let type = try s("type")
         switch type {
         case "ready": self = .ready(model: try s("model"), baseURL: try s("base_url"))
-        case "request_observation": self = .requestObservation(seq: try c.decode(UInt64.self, forKey: Key("seq")))
+        case "request_observation":
+            self = .requestObservation(seq: try c.decode(UInt64.self, forKey: Key("seq")),
+                                       settle: try c.decodeIfPresent(Bool.self, forKey: Key("settle")) ?? false,
+                                       maxWaitMs: try c.decodeIfPresent(UInt64.self, forKey: Key("max_wait_ms")))
         case "action":
             self = .action(id: try s("id"), step: try c.decode(UInt32.self, forKey: Key("step")),
                            action: try c.decode(Action.self, forKey: Key("action")))
@@ -303,6 +357,7 @@ public enum AgentEvent: Codable, Equatable, Sendable {
             self = .finished(summary: try s("summary"), steps: try c.decode(UInt32.self, forKey: Key("steps")),
                              ok: try c.decode(Bool.self, forKey: Key("ok")))
         case "error": self = .error(message: try s("message"))
+        case "state": self = .state(try s("state"))
         default: self = .unknown(type: type)
         }
     }
@@ -313,7 +368,11 @@ public enum AgentEvent: Codable, Equatable, Sendable {
         switch self {
         case .ready(let m, let b):
             try c.encode(m, forKey: Key("model")); try c.encode(b, forKey: Key("base_url"))
-        case .requestObservation(let seq): try c.encode(seq, forKey: Key("seq"))
+        case .requestObservation(let seq, let settle, let maxWaitMs):
+            try c.encode(seq, forKey: Key("seq"))
+            // `settle: false` is the default and stays off the wire, like a v0.2 core sends it.
+            if settle { try c.encode(true, forKey: Key("settle")) }
+            try c.encodeIfPresent(maxWaitMs, forKey: Key("max_wait_ms"))
         case .action(let id, let step, let a):
             try c.encode(id, forKey: Key("id")); try c.encode(step, forKey: Key("step"))
             try c.encode(a, forKey: Key("action"))
@@ -330,6 +389,7 @@ public enum AgentEvent: Codable, Equatable, Sendable {
             try c.encode(s, forKey: Key("summary")); try c.encode(st, forKey: Key("steps"))
             try c.encode(ok, forKey: Key("ok"))
         case .error(let m): try c.encode(m, forKey: Key("message"))
+        case .state(let st): try c.encode(st, forKey: Key("state"))
         case .unknown: break
         }
     }

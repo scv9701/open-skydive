@@ -30,6 +30,11 @@ else
   "$SKYDIVE_AGENT_PATH" --sim --task "$TASK"
 fi
 
+if [[ $# -eq 0 ]] && command -v swift >/dev/null; then
+  echo "== live mode (v0.3): Swift LiveSession <-> Rust core <-> mock LLM =="
+  (cd "$ROOT/mac" && swift test --filter LiveIntegrationTests 2>&1 | grep -E "error|passed|failed" | tail -3)
+fi
+
 if [[ $# -eq 0 ]]; then
   echo "== live mode (v0.3): three utterances into one persistent session, user grabs the mouse in the first =="
   "$SKYDIVE_AGENT_PATH" --sim --live --takeover-after 2 \

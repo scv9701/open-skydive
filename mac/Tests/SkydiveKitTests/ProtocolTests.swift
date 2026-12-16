@@ -138,3 +138,81 @@ final class ProtocolTests: XCTestCase {
         XCTAssertFalse(dumped.contains("sk-secret-123"))
     }
 }
+
+// MARK: - v0.3 live mode (docs/LIVE.md §3)
+
+final class LiveProtocolTests: XCTestCase {
+    private func object(_ data: Data) throws -> [String: Any] {
+        try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    private func roundTrip<T: Codable & Equatable>(_ value: T, file: StaticString = #filePath, line: UInt = #line) throws {
+        let data = try NDJSON.line(value)
+        XCTAssertEqual(try JSONDecoder().decode(T.self, from: data), value, file: file, line: line)
+    }
+
+    func testUtteranceAndUserActivityWireFormat() throws {
+        XCTAssertEqual(String(decoding: try NDJSON.line(HostMessage.utterance(text: "뉴스를 눌러줘", final: false)), as: UTF8.self),
+                       "{\"final\":false,\"text\":\"뉴스를 눌러줘\",\"type\":\"utterance\"}\n")
+        XCTAssertEqual(String(decoding: try NDJSON.line(HostMessage.userActivity(kind: "mouse")), as: UTF8.self),
+                       "{\"kind\":\"mouse\",\"type\":\"user_activity\"}\n")
+        XCTAssertEqual(try NDJSON.decode(HostMessage.self, from: #"{"type":"utterance","text":"hi","final":true}"#),
+                       .utterance(text: "hi", final: true))
+        XCTAssertEqual(try NDJSON.decode(HostMessage.self, from: #"{"type":"user_activity","kind":"stop"}"#),
+                       .userActivity(kind: "stop"))
+        for kind in ["mouse", "keyboard", "stop"] { try roundTrip(HostMessage.userActivity(kind: kind)) }
+        try roundTrip(HostMessage.utterance(text: "그다음 mac 폴더 열어줘", final: true))
+    }
+
+    func testObservationLiveFields() throws {
+        let obs = Observation(seq: 3, app: "Google Chrome", ui: [Element(id: "e88", role: "link", label: "정치")],
+                              regions: [[0, 0, 160, 90], [320, 450, 640, 45]],
+                              crops: [Crop(rect: [0, 0, 160, 90], jpegB64: "/9j/4AAQ")],
+                              settledMs: 412)
+        let o = try object(try NDJSON.encoder().encode(HostMessage.observation(obs)))
+        XCTAssertEqual((o["regions"] as? [[NSNumber]])?.map { $0.map(\.doubleValue) }, [[0, 0, 160, 90], [320, 450, 640, 45]])
+        let crops = try XCTUnwrap(o["crops"] as? [[String: Any]])
+        XCTAssertEqual(crops.first?["jpeg_b64"] as? String, "/9j/4AAQ")
+        XCTAssertEqual((crops.first?["rect"] as? [NSNumber])?.map(\.doubleValue), [0, 0, 160, 90])
+        XCTAssertEqual(Set(crops.first?.keys ?? [:].keys), ["rect", "jpeg_b64"])
+        XCTAssertEqual((o["settled_ms"] as? NSNumber)?.intValue, 412)
+        try roundTrip(HostMessage.observation(obs))
+
+        // Empty regions (watching, nothing changed) stay on the wire; unset fields are omitted.
+        let quiet = try object(try NDJSON.encoder().encode(HostMessage.observation(
+            Observation(seq: 4, app: "Notes", ui: [], regions: []))))
+        XCTAssertEqual((quiet["regions"] as? [Any])?.count, 0)
+        XCTAssertNil(quiet["crops"])
+        XCTAssertNil(quiet["settled_ms"])
+        let v02 = try object(try NDJSON.encoder().encode(HostMessage.observation(Observation(seq: 5, app: "Notes", ui: []))))
+        XCTAssertEqual(Set(v02.keys), ["type", "seq", "app", "ui"])
+    }
+
+    func testRequestObservationSettle() throws {
+        let cases: [(String, AgentEvent)] = [
+            (#"{"type":"request_observation","seq":1}"#, .requestObservation(seq: 1)),
+            (#"{"type":"request_observation","seq":2,"settle":true}"#, .requestObservation(seq: 2, settle: true)),
+            (#"{"type":"request_observation","seq":3,"settle":true,"max_wait_ms":1500}"#,
+             .requestObservation(seq: 3, settle: true, maxWaitMs: 1500)),
+        ]
+        for (json, expected) in cases {
+            let ev = try NDJSON.decode(AgentEvent.self, from: json)
+            XCTAssertEqual(ev, expected, json)
+            let reencoded = try object(try NDJSON.encoder().encode(ev))
+            XCTAssertEqual(NSDictionary(dictionary: reencoded), NSDictionary(dictionary: try object(Data(json.utf8))), json)
+        }
+        // An explicit `settle:false` decodes to the default.
+        XCTAssertEqual(try NDJSON.decode(AgentEvent.self, from: #"{"type":"request_observation","seq":4,"settle":false}"#),
+                       .requestObservation(seq: 4))
+    }
+
+    func testStateEvent() throws {
+        for s in ["idle", "acting", "paused"] {
+            let json = "{\"state\":\"\(s)\",\"type\":\"state\"}"
+            let ev = try NDJSON.decode(AgentEvent.self, from: json)
+            XCTAssertEqual(ev, .state(s))
+            XCTAssertEqual(ev.type, "state")
+            XCTAssertEqual(String(decoding: try NDJSON.line(ev), as: UTF8.self), json + "\n")
+        }
+    }
+}

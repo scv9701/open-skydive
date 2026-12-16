@@ -15,17 +15,42 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
     public var maxElements: Int
     /// Max tree depth walked below the focused window.
     public var maxDepth: Int
-    /// Attach a PNG screenshot (macOS 14+, needs Screen Recording permission).
+    /// Attach images: with a running `watcher`, JPEG crops of the largest changed regions;
+    /// otherwise a full-screen PNG (macOS 14+). Both need Screen Recording permission.
     public var screenshots: Bool
+
+    /// Tag on every CGEvent this desktop posts (`eventSourceUserData`), so `InputMonitor` can tell
+    /// the executor's input from the user's.
+    public static let syntheticEventTag: Int64 = 0x5D1E
 
     private let lock = NSLock()
     private var elementMap: [String: AXUIElement] = [:]
     private var frameMap: [String: CGRect] = [:]
+    private var _watcher: ScreenWatcher?
+
+    // Stable ids (LIVE.md §2.4): an element keeps its id for as long as the app keeps the
+    // AXUIElement (CF equality), so the core can diff observations by id. Ids are never reused
+    // within one app; everything is dropped when the observed app changes.
+    private var idPid: pid_t?
+    private var idByElement: [AXUIElement: String] = [:]
+    private var elementById: [String: AXUIElement] = [:]
+    private var nextId = 1
+    /// Above this many remembered elements, those not in the current observation are forgotten
+    /// (long sessions in one browser tab would otherwise grow without bound).
+    static let maxRememberedIds = 5000
 
     public init(maxElements: Int = 200, maxDepth: Int = 25, screenshots: Bool = false) {
         self.maxElements = maxElements
         self.maxDepth = maxDepth
         self.screenshots = screenshots
+    }
+
+    /// Screen watcher for changed regions, crops and settle detection. Optional: without one
+    /// (no Screen Recording permission) observations carry no regions and settling falls back
+    /// to polling the AX tree.
+    public var watcher: ScreenWatcher? {
+        get { lock.withLock { _watcher } }
+        set { lock.withLock { _watcher = newValue } }
     }
 
     // MARK: Permissions
@@ -145,15 +170,38 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
         var elements: [Element] = []
         var map: [String: AXUIElement] = [:]
         var frames: [String: CGRect] = [:]
-        for i in keep {
-            var e = found[i].element
-            e.id = "e\(elements.count + 1)"
-            map[e.id] = found[i].ax
-            if let f = found[i].frame { frames[e.id] = f }
-            elements.append(e)
+        lock.withLock {
+            if idPid != app.processIdentifier {
+                idPid = app.processIdentifier
+                idByElement = [:]
+                elementById = [:]
+                nextId = 1
+            }
+            for i in keep {
+                let ax = found[i].ax
+                let id: String
+                if let known = idByElement[ax] {
+                    id = known
+                } else {
+                    id = "e\(nextId)"
+                    nextId += 1
+                    idByElement[ax] = id
+                    elementById[id] = ax
+                }
+                guard map[id] == nil else { continue } // same element reached twice in the walk
+                var e = found[i].element
+                e.id = id
+                map[id] = ax
+                if let f = found[i].frame { frames[id] = f }
+                elements.append(e)
+            }
+            if idByElement.count > Self.maxRememberedIds {
+                idByElement = idByElement.filter { map[$0.value] != nil }
+                elementById = map
+            }
+            elementMap = map
+            frameMap = frames
         }
-
-        lock.withLock { elementMap = map; frameMap = frames }
 
         var obs = Observation(app: appName, ui: elements)
         var notes: [String] = []
@@ -162,8 +210,62 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
         }
         if skippedOffscreen > 0 { notes.append("elements scrolled out of view are hidden; scroll to reach them") }
         if !notes.isEmpty { obs.note = notes.joined(separator: "; ") }
-        if screenshots { obs.screenshotPngB64 = await Self.screenshotPNGBase64() }
+        if let watcher, watcher.isRunning {
+            let regions = watcher.takeDirty()
+            obs.regions = regions
+            if screenshots {
+                // Only what changed, largest first: a 256×128 crop costs ~100 tokens against
+                // ~1k for a full frame (LIVE.md §1).
+                let largest = regions.sorted { $0[2] * $0[3] > $1[2] * $1[3] }.prefix(3)
+                obs.crops = largest.compactMap { r in watcher.crop(r).map { Crop(rect: r, jpegB64: $0) } }
+            }
+        } else if screenshots {
+            obs.screenshotPngB64 = await Self.screenshotPNGBase64()
+        }
         return obs
+    }
+
+    // MARK: Settle
+
+    /// Waits for the screen to stop changing, at most `maxMs`. Uses the screen watcher when it
+    /// runs; otherwise reads a cheap signature of the target window's AX tree every 120 ms until
+    /// two consecutive reads match (no Screen Recording permission needed).
+    public func waitForSettle(maxMs: UInt64) async -> UInt64 {
+        if let watcher, watcher.isRunning { return await watcher.waitForSettle(maxMs: maxMs) }
+        let start = FrameDiffer.monotonicMs()
+        func elapsed() -> UInt64 { FrameDiffer.monotonicMs() - start }
+        var last = treeSignature()
+        while elapsed() < maxMs {
+            let pause = min(120, maxMs - elapsed())
+            try? await Task.sleep(nanoseconds: pause * 1_000_000)
+            let sig = treeSignature()
+            if sig == last { break }
+            last = sig
+        }
+        return elapsed()
+    }
+
+    /// Hash of roles, labels and values over (a bounded part of) the target window's tree, plus
+    /// the node count. Equal across two reads = nothing visible in the tree changed in between.
+    private func treeSignature() -> Int {
+        guard let app = currentTarget() else { return 0 }
+        let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        _ = AXUIElementSetMessagingTimeout(axApp, 0.25)
+        let root = Self.elementAttr(axApp, "AXFocusedWindow") ?? Self.elementAttr(axApp, "AXMainWindow") ?? axApp
+        var hasher = Hasher()
+        var count = 0
+        var stack: [(AXUIElement, Int)] = [(root, 0)]
+        while let (el, depth) = stack.popLast(), count < 1500 {
+            count += 1
+            hasher.combine(Self.stringAttr(el, "AXRole"))
+            hasher.combine(Self.stringAttr(el, "AXTitle"))
+            hasher.combine(Self.valueString(el))
+            if depth < maxDepth, let children = Self.children(el) {
+                for c in children.reversed() { stack.append((c, depth + 1)) }
+            }
+        }
+        hasher.combine(count)
+        return hasher.finalize()
     }
 
     /// Roles whose name browsers expose as child static texts.
@@ -216,14 +318,13 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
 
         case .scroll(let target, let dy):
             if let t = target {
-                guard let f = frame(t) else { return .failure("unknown target \(t)") }
+                guard let f = frame(t) ?? element(t).flatMap(Self.frame(of:)) else { return .failure("unknown target \(t)") }
                 Self.moveMouse(to: CGPoint(x: f.midX, y: f.midY))
             }
             // Protocol: positive dy scrolls content down (towards the end); CG wheel is the opposite.
             let src = CGEventSource(stateID: .hidSystemState)
-            let ev = CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 1,
-                             wheel1: Int32(clamping: -dy), wheel2: 0, wheel3: 0)
-            ev?.post(tap: .cghidEventTap)
+            Self.post(CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 1,
+                              wheel1: Int32(clamping: -dy), wheel2: 0, wheel3: 0))
             return .success
 
         case .openApp(let name):
@@ -248,9 +349,11 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
         await Self.activate(app)
     }
 
+    /// Elements of the latest observation first; with stable ids, an element seen earlier that
+    /// the app still has is valid too.
     private func element(_ id: String) -> AXUIElement? {
         lock.lock(); defer { lock.unlock() }
-        return elementMap[id]
+        return elementMap[id] ?? elementById[id]
     }
 
     private func frame(_ id: String) -> CGRect? {
@@ -328,20 +431,24 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
 
     // MARK: CGEvent helpers
 
+    /// Posts `ev` tagged as ours, so the input monitor does not mistake it for the user.
+    static func post(_ ev: CGEvent?) {
+        guard let ev else { return }
+        ev.setIntegerValueField(.eventSourceUserData, value: syntheticEventTag)
+        ev.post(tap: .cghidEventTap)
+    }
+
     static func moveMouse(to p: CGPoint) {
         let src = CGEventSource(stateID: .hidSystemState)
-        CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?
-            .post(tap: .cghidEventTap)
+        post(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left))
     }
 
     static func click(at p: CGPoint) {
         let src = CGEventSource(stateID: .hidSystemState)
         moveMouse(to: p)
-        CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: p, mouseButton: .left)?
-            .post(tap: .cghidEventTap)
+        post(CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: p, mouseButton: .left))
         usleep(10_000)
-        CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: p, mouseButton: .left)?
-            .post(tap: .cghidEventTap)
+        post(CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: p, mouseButton: .left))
     }
 
     /// Types arbitrary Unicode (incl. Hangul) independent of the keyboard layout.
@@ -355,7 +462,7 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
                 guard let ev = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: keyDown) else { continue }
                 ev.flags = []
                 ev.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
-                ev.post(tap: .cghidEventTap)
+                post(ev)
             }
             usleep(3_000)
             i += 16
@@ -367,7 +474,7 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
         for keyDown in [true, false] {
             guard let ev = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: keyDown) else { continue }
             ev.flags = flags
-            ev.post(tap: .cghidEventTap)
+            post(ev)
         }
     }
 

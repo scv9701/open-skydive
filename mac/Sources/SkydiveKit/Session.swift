@@ -116,7 +116,7 @@ public final class Session: @unchecked Sendable {
             case .ready(let model, let baseURL):
                 onEvent(.ready(model: model, baseURL: baseURL))
 
-            case .requestObservation(let seq):
+            case .requestObservation(let seq, _, _):
                 let t0 = elapsedMs
                 var obs = await desktop.observe()
                 obs.seq = seq
@@ -154,6 +154,9 @@ public final class Session: @unchecked Sendable {
                 // The core always follows `error` with `finished`; consume it here so the next run
                 // does not see a stale `finished`.
                 if agentError == nil { agentError = message }
+
+            case .state:
+                break // live-mode state (LIVE.md); the per-task loop does not use it
 
             case .unknown(let type):
                 onEvent(.unknownMessage(type: type))

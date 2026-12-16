@@ -176,6 +176,18 @@ Security notes:
   takeover drops a pending confirmation, the core ignores any later answer to it; the host should
   close its dialog when the state leaves `acting`.
 
+Host implementation notes (mac/, `LiveSession`, `FrameDiffer`, `ScreenWatcher`, `InputMonitor`):
+- `regions` is left out when no screen watcher runs (unknown), and `[]` means watched, nothing changed.
+- Settling waits at least one frame (250 ms at 4 fps): the change an action causes only shows in
+  the next captured frame.
+- The watcher excludes the HUD's own windows (its scrolling log would never settle) and the cursor.
+- While a confirm dialog is open the host holds later actions and observation requests in order; a
+  takeover, a new final utterance, Stop or a non-acting `state` withdraws the dialog unanswered.
+- The takeover drop rule only arms while the core acts (or a final utterance was just sent): an idle
+  core ignores `user_activity` and sends no `state`, so arming it then would drop the next command.
+- `mac/Tests/.../LiveIntegrationTests` runs Swift `LiveSession` against the real Rust core and the
+  mock LLM (spoken command, follow-up, takeover, next command); `scripts/e2e.sh` runs it.
+
 ## 4. Measured (real `qwen4-35b-a3b`, simulated desktop, 2026-12-16)
 
 `skydive-agent --sim --live` against the person's vLLM, `reasoning_effort=low` **[C]**:

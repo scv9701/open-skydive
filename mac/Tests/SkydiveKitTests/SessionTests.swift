@@ -99,7 +99,7 @@ final class FakeAgent: AgentTransport, @unchecked Sendable {
                 pending.remove(id); deleteDone = true
                 if pending.isEmpty { requestObservation() }
             }
-        case .interrupt, .reset, .shutdown:
+        case .interrupt, .reset, .shutdown, .utterance, .userActivity:
             break
         }
     }

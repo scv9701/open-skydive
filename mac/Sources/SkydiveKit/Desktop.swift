@@ -15,6 +15,16 @@ public protocol Desktop: AnyObject, Sendable {
     /// Current UI. `seq` is filled in by the session.
     func observe() async -> Observation
     func perform(_ action: Action) async -> ActionOutcome
+    /// Waits until the screen stops changing (a page finished loading, an animation ended), at
+    /// most `maxMs`; returns how long it waited. Answers `request_observation{settle:true}` so
+    /// the model does not have to guess `wait` durations (LIVE.md §2.4).
+    func waitForSettle(maxMs: UInt64) async -> UInt64
+}
+
+extension Desktop {
+    /// Desktops that cannot tell whether the screen is still changing (e.g. the simulator, whose
+    /// actions take effect immediately) are always settled.
+    public func waitForSettle(maxMs: UInt64) async -> UInt64 { 0 }
 }
 
 /// The simulated desktop from PROTOCOL.md (mirrors the Rust `--sim` desktop): two apps, `Notes`
