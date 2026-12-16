@@ -57,12 +57,24 @@ public final class AgentBridge: AgentTransport, @unchecked Sendable {
 
         process.executableURL = executableURL
         process.arguments = arguments
-        var env = ProcessInfo.processInfo.environment
+        var env = Self.inheritedEnvironment(ProcessInfo.processInfo.environment)
         for (k, v) in environment { env[k] = v }
         process.environment = env
         process.standardInput = stdinPipe
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
+    }
+
+    /// What the child inherits from this process: an allowlist, so nothing like
+    /// `DYLD_INSERT_LIBRARIES` reaches it. `SKYDIVE_*` settings pass through for the CLI (a shell
+    /// the user controls); an .app takes its settings from its own defaults instead
+    /// (`LLMConfig.resolve`), since anything can `launchctl setenv` them for every app.
+    static func inheritedEnvironment(_ parent: [String: String],
+                                     inApp: Bool = AgentLocator.runningInAppBundle) -> [String: String] {
+        let keep: Set<String> = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG",
+                                 "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "TERM", "NO_COLOR",
+                                 "RUST_LOG", "RUST_BACKTRACE"]
+        return parent.filter { k, _ in keep.contains(k) || (!inApp && k.hasPrefix("SKYDIVE_")) }
     }
 
     public func start() throws {

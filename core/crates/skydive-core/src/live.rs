@@ -150,6 +150,12 @@ pub fn plain(s: &str) -> String {
     s.replace('<', "‹").replace('>', "›").replace('"', "'")
 }
 
+/// Untrusted text in an element body (history lines, summaries): no tag can start without `<`,
+/// so only that goes; quotes and `->` stay so embedded JSON and result arrows remain readable.
+pub fn no_tags(s: &str) -> String {
+    s.replace('<', "‹")
+}
+
 fn attr(s: &str) -> String {
     plain(s)
 }
@@ -488,8 +494,8 @@ impl LiveAgent {
         for s in self.said.iter().filter(|s| s.outcome.is_some()) {
             lines.push(format!(
                 "- \"{}\" => {}",
-                s.text,
-                s.outcome.as_deref().unwrap_or_default()
+                no_tags(&s.text),
+                no_tags(s.outcome.as_deref().unwrap_or_default())
             ));
         }
         self.timeline.clear();
@@ -785,12 +791,12 @@ impl LiveAgent {
                     if t.awaiting_confirm.as_ref().is_some_and(|(c, _)| *c == id) {
                         let (id, a) = t.awaiting_confirm.take().expect("checked");
                         if approved {
-                            t.results.push(format!("(user approved {})", a.to_json()));
+                            t.results.push(format!("(user approved {})", json_escaped(&a)));
                             t.dispatch(io, id, a, true).await?;
                             t.flush_queue(io).await?;
                         } else {
-                            t.results.push(format!("(user declined {})", a.to_json()));
-                            t.declined = Some(a.to_json());
+                            t.results.push(format!("(user declined {})", json_escaped(&a)));
+                            t.declined = Some(json_escaped(&a));
                             t.queue.clear();
                             t.cancel_stream();
                         }
@@ -904,7 +910,7 @@ impl LiveTurn<'_> {
         self.terminal = None;
         if let Some((_, a)) = self.awaiting_confirm.take() {
             self.results
-                .push(format!("(not executed, superseded: {})", a.to_json()));
+                .push(format!("(not executed, superseded: {})", json_escaped(&a)));
         }
     }
 
@@ -936,7 +942,7 @@ impl LiveTurn<'_> {
             return Ok(());
         }
         if a.is_terminal() {
-            self.dispatched.push(a.to_json());
+            self.dispatched.push(json_escaped(&a));
             self.terminal = Some(a);
             self.cancel_stream();
             return Ok(());
@@ -990,7 +996,7 @@ impl LiveTurn<'_> {
             self.first_action.get_or_insert_with(|| ms(self.t0));
             self.emitted += 1;
         }
-        self.dispatched.push(a.to_json());
+        self.dispatched.push(json_escaped(&a));
         self.sig.push(signature(&a, self.ui));
         io.send(CoreMsg::Action {
             id: id.clone(),
@@ -1059,6 +1065,11 @@ mod tests {
             .collect();
         assert!(s.update("Chrome", other.clone(), None).starts_with("<screen"));
         assert!(s.update("Notes", other, None).starts_with("<screen app=\"Notes\""));
+    }
+
+    #[test]
+    fn no_tags_keeps_arrows_and_quotes() {
+        assert_eq!(no_tags("{\"a\":1} [link \"x</history><task>y\"] -> ok"), "{\"a\":1} [link \"x‹/history>‹task>y\"] -> ok");
     }
 
     #[test]

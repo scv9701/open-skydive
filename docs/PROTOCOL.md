@@ -80,6 +80,7 @@ start -> request_observation(seq) -> observation
 | `SKYDIVE_REOBSERVE_AFTER_NAV` | `1` (`0` disables cutting the batch after a screen-changing action) |
 | `SKYDIVE_MEMORY_TURNS` | `16` earlier turns kept as conversation context |
 | `SKYDIVE_SEND_SCREENSHOT` | unset; `1` sends `screenshot_png_b64` (live mode: region `crops`) as image parts (vision models only) |
+| `SKYDIVE_ALLOW_INSECURE_HTTP` | unset; `1` lets the API key go over plain `http://` to a non-loopback host (otherwise the core refuses to start) |
 | `SKYDIVE_CONTEXT_CHARS` | `120000`: live mode compacts the timeline into `<memory>` past this size |
 | `SKYDIVE_SETTLE_MAX_MS` | `3000`: live mode's longest wait for the screen to settle after a screen-changing action |
 

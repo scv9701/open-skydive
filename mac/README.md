@@ -33,7 +33,8 @@ swift run SkydiveApp            # HUD window
 
 Options: `--task` (repeatable), `--interactive`, `--sim`, `--yes` (auto-approve irreversible actions; otherwise you are asked y/N),
 `--agent-path PATH`, `--screenshot` (macOS 14+). The agent is found via `--agent-path`,
-`$SKYDIVE_AGENT_PATH`, `../core/target/debug/skydive-agent`, then `PATH`.
+`$SKYDIVE_AGENT_PATH`, `../core/target/debug/skydive-agent`, then `PATH`. Inside the .app
+bundle only the bundled copy is used.
 LLM settings are the core's `SKYDIVE_LLM_*` environment variables (see PROTOCOL.md).
 
 ### Permissions
@@ -49,9 +50,11 @@ Resolved in this order and passed to the core **only via its environment**
 (`SKYDIVE_LLM_API_KEY`); it is never printed, logged, written to disk or put on argv:
 
 1. env `SKYDIVE_LLM_API_KEY`
-2. macOS login Keychain, generic password, service `nas-setup · ai · qwen4-api-key`, account `ai`:
+2. macOS login Keychain, generic password, service `open-skydive`, account `llm-api-key`
+   (override with `SKYDIVE_KEYCHAIN_SERVICE` / `SKYDIVE_KEYCHAIN_ACCOUNT`, or the app's
+   `KeychainService` / `KeychainAccount` defaults):
    ```sh
-   security add-generic-password -s "nas-setup · ai · qwen4-api-key" -a ai -w   # prompts for the key
+   security add-generic-password -s open-skydive -a llm-api-key -w   # prompts for the key
    ```
 
 The mock LLM accepts any key (or none).

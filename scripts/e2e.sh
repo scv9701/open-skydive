@@ -8,7 +8,7 @@ TASK="${1:-메모에 '안녕 Skydive' 라고 쓰고 저장해줘}"
 
 (cd "$ROOT/core" && cargo build --workspace --quiet)
 export MOCK_LLM_API_KEY="e2e-dummy-key"
-"$ROOT/core/target/debug/mock-llm" --host 127.0.0.1 --port "$PORT" 2>/tmp/open-skydive-mock.log &
+"$ROOT/core/target/debug/mock-llm" --host 127.0.0.1 --port "$PORT" 2>"$(mktemp -t open-skydive-mock)" &
 MOCK_PID=$!
 trap 'kill $MOCK_PID 2>/dev/null || true' EXIT
 for _ in $(seq 50); do curl -fs -H "Authorization: Bearer $MOCK_LLM_API_KEY" "http://127.0.0.1:$PORT/v1/models" >/dev/null && break; sleep 0.1; done

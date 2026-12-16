@@ -1,17 +1,34 @@
 #!/usr/bin/env bash
-# macOS: run open-skydive against the real local LLM (qwen4-35b-a3b on pgx) through an SSH tunnel.
+# macOS: run open-skydive against your own OpenAI-compatible LLM server.
 # The API key is read from the macOS Keychain into the environment of this process only.
+# Optional SSH tunnel: set SKYDIVE_SSH_HOST and SKYDIVE_SSH_FORWARD (e.g. 127.0.0.1:30590:127.0.0.1:8000),
+# or the app's SSHHost / SSHForward defaults. Nothing here points at a particular network.
 # Usage: scripts/run-local-llm.sh [--sim] "task..."
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-FWD="127.0.0.1:30590:192.168.1.5:30590"
+DOMAIN="dev.falconeyes.openskydive"
+setting() { # env var, defaults key
+  local v="${!1:-}"
+  [[ -n "$v" ]] || v="$(defaults read "$DOMAIN" "$2" 2>/dev/null || true)"
+  printf '%s' "$v"
+}
 
-if ! pgrep -f "$FWD" >/dev/null; then
-  echo "opening SSH tunnel to pgx ($FWD)"
-  ssh -f -N -o ExitOnForwardFailure=yes -L "$FWD" pgx
+SSH_HOST="$(setting SKYDIVE_SSH_HOST SSHHost)"
+FWD="$(setting SKYDIVE_SSH_FORWARD SSHForward)"
+if [[ -n "$SSH_HOST" && -n "$FWD" ]]; then
+  [[ "$SSH_HOST" =~ ^[A-Za-z0-9._@-]+$ && "$SSH_HOST" != -* ]] || { echo "bad SKYDIVE_SSH_HOST" >&2; exit 2; }
+  [[ "$FWD" =~ ^(127\.0\.0\.1|localhost):[0-9]+:[A-Za-z0-9.-]+:[0-9]+$ ]] || { echo "SKYDIVE_SSH_FORWARD must be 127.0.0.1:PORT:HOST:PORT" >&2; exit 2; }
+  if ! pgrep -f -- "$FWD" >/dev/null; then
+    echo "opening SSH tunnel ($FWD via $SSH_HOST)"
+    ssh -f -N -o ExitOnForwardFailure=yes -L "$FWD" -- "$SSH_HOST"
+  fi
 fi
 
-SKYDIVE_LLM_API_KEY="$(security find-generic-password -s "nas-setup · ai · qwen4-api-key" -a ai -w)"
+if [[ -z "${SKYDIVE_LLM_API_KEY:-}" ]]; then
+  SERVICE="$(setting SKYDIVE_KEYCHAIN_SERVICE KeychainService)"; SERVICE="${SERVICE:-open-skydive}"
+  ACCOUNT="$(setting SKYDIVE_KEYCHAIN_ACCOUNT KeychainAccount)"; ACCOUNT="${ACCOUNT:-llm-api-key}"
+  SKYDIVE_LLM_API_KEY="$(security find-generic-password -s "$SERVICE" -a "$ACCOUNT" -w)"
+fi
 export SKYDIVE_LLM_API_KEY
 export SKYDIVE_LLM_BASE_URL="${SKYDIVE_LLM_BASE_URL:-http://127.0.0.1:30590/v1}"
 export SKYDIVE_LLM_MODEL="${SKYDIVE_LLM_MODEL:-qwen4-35b-a3b}"

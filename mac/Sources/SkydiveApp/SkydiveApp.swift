@@ -46,7 +46,9 @@ final class HUDModel: ObservableObject {
     private var bridge: AgentBridge?
     private var live: LiveSession?
     /// One desktop for the app's lifetime, so element ids stay stable across agent restarts too.
-    private let desktop = AXDesktop(screenshots: ProcessInfo.processInfo.environment["SKYDIVE_SEND_SCREENSHOT"] == "1")
+    /// The app trusts only its own defaults, not its environment (see `AgentLocator`).
+    private static let appEnvironment: [String: String] = [:]
+    private let desktop = AXDesktop(screenshots: UserDefaults.standard.bool(forKey: "SendScreenshot"))
     private var watcher: ScreenWatcher?
     private var inputMonitor: InputMonitor?
     private let confirmDialog = ConfirmDialog()
@@ -93,14 +95,36 @@ final class HUDModel: ObservableObject {
         Task { @MainActor in self.append(line) }
     }
 
+    /// The log file keeps timings and outcomes, not what was typed: text the agent types can be a
+    /// password or a private message. Owner-only, rotated at 5 MB (one previous file kept).
     private static func writeLog(_ line: String) {
         let stamp = ISO8601DateFormatter().string(from: Date())
-        let data = Data("\(stamp) \(line)\n".utf8)
+        let data = Data("\(stamp) \(redactTyped(line))\n".utf8)
+        let fm = FileManager.default
+        if let size = (try? fm.attributesOfItem(atPath: logURL.path))?[.size] as? Int, size > 5_000_000 {
+            let old = logURL.appendingPathExtension("1")
+            try? fm.removeItem(at: old)
+            try? fm.moveItem(at: logURL, to: old)
+        }
+        if !fm.fileExists(atPath: logURL.path) {
+            fm.createFile(atPath: logURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        }
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: logURL.path)
         if let h = try? FileHandle(forWritingTo: logURL) {
             h.seekToEndOfFile(); h.write(data); try? h.close()
-        } else {
-            try? data.write(to: logURL)
         }
+    }
+
+    /// `type "secret"` -> `type (6 chars)`. Greedy to the line's last quote: typed text is not
+    /// escaped in log lines, so a quote inside it must not end the match early.
+    static func redactTyped(_ line: String) -> String {
+        guard let re = try? NSRegularExpression(pattern: #"type "(.*)""#) else { return line }
+        var out = line
+        for m in re.matches(in: line, range: NSRange(line.startIndex..., in: line)).reversed() {
+            guard let whole = Range(m.range, in: line), let body = Range(m.range(at: 1), in: line) else { continue }
+            out.replaceSubrange(whole, with: "type (\(line[body].count) chars)")
+        }
+        return out
     }
 
     // MARK: Startup
@@ -127,10 +151,12 @@ final class HUDModel: ObservableObject {
 
     func refreshStatus(promptAX: Bool = false) {
         let ax = AXDesktop.isTrusted(prompt: promptAX)
-        let key = LLMConfig.resolve().apiKeySource ?? "missing"
-        let tunnel = LLMTunnel.isNeeded() ? (LLMTunnel.isUp() ? "up" : "down") : "n/a"
+        let llm = LLMConfig.resolve(environment: Self.appEnvironment)
+        let key = llm.apiKeySource ?? "missing"
+        let endpoint = URL(string: llm.baseURL ?? "http://127.0.0.1:30590/v1").map { "\($0.host ?? "?"):\($0.port.map(String.init) ?? "")" } ?? "?"
+        let tunnel = LLMTunnel.configured(environment: Self.appEnvironment).map { LLMTunnel.isNeeded(environment: Self.appEnvironment) ? (LLMTunnel.isUp(port: $0.localPort) ? "up" : "down") : "n/a" } ?? "n/a"
         let screen = screenWatching ? "watching" : (ScreenWatcher.hasPermission ? "off" : "not allowed?")
-        status = "Accessibility: \(ax ? "ok" : "NOT allowed")  ·  API key: \(key)  ·  tunnel: \(tunnel)  ·  screen: \(screen)  ·  speech: \(voice.supportsOnDevice ? "on-device" : "server") ko-KR"
+        status = "Accessibility: \(ax ? "ok" : "NOT allowed")  ·  LLM: \(endpoint)  ·  API key: \(key)  ·  tunnel: \(tunnel)  ·  screen: \(screen)  ·  speech: \(voice.supportsOnDevice ? "on-device" : "server") ko-KR"
     }
 
     // MARK: Perception
@@ -317,10 +343,10 @@ final class HUDModel: ObservableObject {
             return nil
         }
         guard let agent = AgentLocator.find() else {
-            append("skydive-agent not found: set SKYDIVE_AGENT_PATH or build core/")
+            append(AgentLocator.runningInAppBundle ? "skydive-agent is missing from the app bundle: rebuild with scripts/build-app.sh" : "skydive-agent not found: set SKYDIVE_AGENT_PATH or build core/")
             return nil
         }
-        let tunnel = LLMTunnel.ensure()
+        let tunnel = LLMTunnel.ensure(environment: Self.appEnvironment)
         append(tunnel.message)
         refreshStatus()
         guard tunnel.ok else { return nil }
@@ -330,7 +356,9 @@ final class HUDModel: ObservableObject {
     /// The long-lived agent + live session. Keeping it alive is what gives the core its timeline.
     private func startAgent(_ agent: URL) -> LiveSession? {
         dropAgent()
-        let config = LLMConfig.resolve()
+        var config = LLMConfig.resolve(environment: Self.appEnvironment)
+        // Crops of changed regions only reach the model when screenshots are on.
+        if UserDefaults.standard.bool(forKey: "SendScreenshot") { config.sendScreenshot = true }
         let keySource = config.apiKeySource ?? "none"
         let bridge = AgentBridge(executableURL: agent,
                                  environment: config.childEnvironment(),
@@ -476,11 +504,14 @@ final class ConfirmDialog: @unchecked Sendable {
         let alert = NSAlert()
         alert.messageText = "Allow irreversible action?"
         alert.informativeText = "\(action.compactDescription)\n\n\(reason)"
-        alert.addButton(withTitle: "Allow")
+        // Deny is the default (Return/Escape): a keystroke meant for another app must never
+        // approve an irreversible action.
         alert.addButton(withTitle: "Deny")
+        alert.addButton(withTitle: "Allow")
+        alert.buttons.last?.keyEquivalent = ""
         lock.withLock { window = alert.window }
         defer { lock.withLock { window = nil } }
-        return alert.runModal() == .alertFirstButtonReturn
+        return alert.runModal() == .alertSecondButtonReturn
     }
 
     /// Aborts the open alert (its `ask` returns false). Callable from any thread. `runModal`

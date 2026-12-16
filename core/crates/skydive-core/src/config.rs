@@ -111,11 +111,21 @@ impl Config {
                 None => Ok(def),
             }
         };
+        let base_url = non_empty("SKYDIVE_LLM_BASE_URL")
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .unwrap_or(d.base_url);
+        let api_key = non_empty("SKYDIVE_LLM_API_KEY");
+        // The key goes out as a bearer token and every request carries the screen's contents:
+        // plain HTTP only to this machine (or a tunnel ending here), unless explicitly allowed.
+        if api_key.is_some() && !is_loopback_or_https(&base_url) && !flag("SKYDIVE_ALLOW_INSECURE_HTTP") {
+            anyhow::bail!(
+                "SKYDIVE_LLM_BASE_URL {base_url} is plain HTTP to another host: use https, an SSH tunnel \
+                 to 127.0.0.1, or set SKYDIVE_ALLOW_INSECURE_HTTP=1 on a network you trust"
+            );
+        }
         Ok(Config {
-            base_url: non_empty("SKYDIVE_LLM_BASE_URL")
-                .map(|s| s.trim().trim_end_matches('/').to_string())
-                .unwrap_or(d.base_url),
-            api_key: non_empty("SKYDIVE_LLM_API_KEY"),
+            base_url,
+            api_key,
             model: non_empty("SKYDIVE_LLM_MODEL").unwrap_or(d.model),
             api,
             // Set-but-empty means "omit the field" (server default).
@@ -135,6 +145,23 @@ impl Config {
             settle_max_ms: num("SKYDIVE_SETTLE_MAX_MS", d.settle_max_ms as u32)? as u64,
         })
     }
+}
+
+/// `https://…`, or `http://` to 127.0.0.1 / localhost / [::1].
+pub fn is_loopback_or_https(url: &str) -> bool {
+    let u = url.trim().to_ascii_lowercase();
+    if u.starts_with("https://") {
+        return true;
+    }
+    let Some(rest) = u.strip_prefix("http://") else { return false };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    let host = if host.starts_with('[') {
+        host.split(']').next().map(|h| &h[1..]).unwrap_or("")
+    } else {
+        host.split(':').next().unwrap_or("")
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
 #[cfg(test)]
@@ -171,6 +198,7 @@ mod tests {
             ("SKYDIVE_REASONING_EFFORT", ""),
             ("SKYDIVE_ALLOW_HAN", "1"),
             ("SKYDIVE_MAX_TOKENS", "999999"),
+            ("SKYDIVE_ALLOW_INSECURE_HTTP", "1"),
         ])
         .unwrap();
         assert_eq!(c.base_url, "http://x/v1");
@@ -180,5 +208,17 @@ mod tests {
         assert_eq!(c.max_tokens, 65536);
         assert!(!format!("{c:?}").contains("sk-secret"));
         assert!(cfg(&[("SKYDIVE_LLM_API", "gemini")]).is_err());
+    }
+
+    #[test]
+    fn key_never_goes_over_plain_http_to_another_host() {
+        let key = ("SKYDIVE_LLM_API_KEY", "k");
+        assert!(cfg(&[("SKYDIVE_LLM_BASE_URL", "http://192.0.2.7:8000/v1"), key]).is_err());
+        assert!(cfg(&[("SKYDIVE_LLM_BASE_URL", "http://localhost.evil.com/v1"), key]).is_err());
+        assert!(cfg(&[("SKYDIVE_LLM_BASE_URL", "http://127.0.0.1@evil.com/v1"), key]).is_err());
+        assert!(cfg(&[("SKYDIVE_LLM_BASE_URL", "http://127.0.0.1:30590/v1"), key]).is_ok());
+        assert!(cfg(&[("SKYDIVE_LLM_BASE_URL", "http://[::1]:8000/v1"), key]).is_ok());
+        assert!(cfg(&[("SKYDIVE_LLM_BASE_URL", "https://llm.example.com/v1"), key]).is_ok());
+        assert!(cfg(&[("SKYDIVE_LLM_BASE_URL", "http://192.0.2.7:8000/v1")]).is_ok(), "no key, nothing to leak");
     }
 }

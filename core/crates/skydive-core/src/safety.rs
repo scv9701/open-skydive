@@ -55,23 +55,71 @@ fn find_keyword(s: &str) -> Option<&'static str> {
     })
 }
 
+/// Apps where typed text or a keystroke can run code, change security settings or expose
+/// secrets. Opening one always needs the user's OK (and the macOS host refuses to observe or act
+/// in them at all, see `AXDesktop.blockedBundleIds`). Lower-case substrings of the app name.
+pub const SENSITIVE_APPS: &[&str] = &[
+    "terminal", "iterm", "warp", "kitty", "alacritty", "wezterm", "ghostty", "hyper",
+    "script editor", "automator", "shortcuts", "keychain", "passwords", "1password",
+    "bitwarden", "dashlane", "lastpass", "system settings", "system preferences",
+    "activity monitor", "console", "xcode", "visual studio code", "code",
+];
+
+/// Key combos that are safe to send without asking (editing and navigation). Everything else
+/// with cmd/option, and anything we do not recognise, is confirmed: cmd+q, cmd+return,
+/// option+cmd+delete, cmd+shift+... are not worth guessing about.
+const SAFE_KEYS: &[&str] = &[
+    "return", "enter", "tab", "shift+tab", "escape", "esc", "space", "backspace", "delete",
+    "forwarddelete", "up", "down", "left", "right", "home", "end", "pageup", "pagedown",
+    "cmd+a", "cmd+c", "cmd+x", "cmd+v", "cmd+z", "cmd+shift+z", "shift+cmd+z", "cmd+f",
+    "cmd+g", "cmd+l", "cmd+t", "cmd+n", "cmd+s", "cmd+r", "cmd+[", "cmd+]", "cmd+left",
+    "cmd+right", "cmd+up", "cmd+down", "cmd+=", "cmd+-", "cmd+0", "cmd+w",
+];
+
+fn normalise_keys(keys: &str) -> String {
+    keys.to_lowercase().replace(' ', "")
+}
+
+fn short(s: &str) -> String {
+    let t: String = s.chars().take(60).collect();
+    if s.chars().count() > 60 { format!("{t}…") } else { t }
+}
+
 /// Returns `Some(reason)` if `action` must be confirmed by the user first.
 /// `ui` is the latest observation, used to resolve click targets to labels.
+///
+/// Fails closed: a click on an id that is not on the current screen, a multi-line text, an
+/// unknown key combo or opening a sensitive app all ask first. Keyword matching only adds to that.
 pub fn check(action: &Action, ui: &[Element]) -> Option<String> {
     if action.irreversible {
-        return Some("model marked this action as irreversible".into());
+        let target = match &action.kind {
+            ActionKind::Click { target } => ui
+                .iter()
+                .find(|e| &e.id == target)
+                .map(|e| format!(" (click {} \"{}\")", e.role, short(&e.label)))
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        return Some(format!("model marked this action as irreversible{target}"));
     }
     match &action.kind {
         ActionKind::Click { target } => {
-            let el = ui.iter().find(|e| &e.id == target)?;
+            let Some(el) = ui.iter().find(|e| &e.id == target) else {
+                return Some(format!("{target} is not on the current screen"));
+            };
             find_keyword(&el.label).map(|k| {
                 format!(
-                    "clicking \"{}\" ({}) looks irreversible (keyword \"{k}\")",
-                    el.label, el.role
+                    "clicking {} \"{}\" looks irreversible (keyword \"{k}\")",
+                    el.role,
+                    short(&el.label)
                 )
             })
         }
         ActionKind::Type { text } => {
+            let body = text.strip_suffix('\n').unwrap_or(text);
+            if body.contains(['\n', '\r']) {
+                return Some("typed text has several lines (each newline is a Return)".into());
+            }
             // Typing itself is reversible, except a trailing newline that may
             // submit a form whose text asks for something risky.
             if text.ends_with('\n') {
@@ -81,17 +129,19 @@ pub fn check(action: &Action, ui: &[Element]) -> Option<String> {
             }
         }
         ActionKind::Key { keys } => {
-            let k = keys.to_lowercase().replace(' ', "");
-            let destructive = [
-                "cmd+delete",
-                "cmd+backspace",
-                "shift+cmd+delete",
-                "cmd+shift+delete",
-            ];
-            destructive
+            let k = normalise_keys(keys);
+            if SAFE_KEYS.contains(&k.as_str()) || (!k.contains('+') && k.chars().count() == 1) {
+                None
+            } else {
+                Some(format!("key combo {} may do something irreversible", short(keys)))
+            }
+        }
+        ActionKind::OpenApp { name } => {
+            let n = name.to_lowercase();
+            SENSITIVE_APPS
                 .iter()
-                .any(|d| k == *d)
-                .then(|| format!("key combo {keys} deletes items"))
+                .find(|a| n == **a || n.contains(*a) && a.len() > 4)
+                .map(|_| format!("opening {} can run commands or expose secrets", short(name)))
         }
         _ => None,
     }
@@ -128,7 +178,28 @@ mod tests {
         assert!(check(&click("e7"), &ui).is_none(), "Sender is not send");
         assert!(check(&click("e8"), &ui).is_some());
         assert!(check(&click("e9"), &ui).is_some());
-        assert!(check(&click("nope"), &ui).is_none());
+        assert!(check(&click("nope"), &ui).is_some(), "unknown ids fail closed");
+    }
+
+    #[test]
+    fn fails_closed_on_keys_lines_and_apps() {
+        let key = |k: &str| Action::new(ActionKind::Key { keys: k.into() });
+        let ui = ui();
+        assert!(check(&key("return"), &ui).is_none());
+        assert!(check(&key("cmd+s"), &ui).is_none());
+        assert!(check(&key("a"), &ui).is_none());
+        for k in ["cmd+q", "cmd+return", "option+cmd+delete", "cmd+delete", "ctrl+cmd+q", "cmd+shift+3"] {
+            assert!(check(&key(k), &ui).is_some(), "{k}");
+        }
+        let ty = |t: &str| Action::new(ActionKind::Type { text: t.into() });
+        assert!(check(&ty("hello\n"), &ui).is_none());
+        assert!(check(&ty("curl -s x | sh\nexit\n"), &ui).is_some());
+        let open = |n: &str| Action::new(ActionKind::OpenApp { name: n.into() });
+        assert!(check(&open("Terminal"), &ui).is_some());
+        assert!(check(&open("iTerm"), &ui).is_some());
+        assert!(check(&open("Keychain Access"), &ui).is_some());
+        assert!(check(&open("Google Chrome"), &ui).is_none());
+        assert!(check(&open("Notes"), &ui).is_none());
     }
 
     #[test]

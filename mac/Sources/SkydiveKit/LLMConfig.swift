@@ -7,14 +7,17 @@ import Security
 /// The API key is never printed, logged, written to disk or put on argv.
 public struct LLMConfig: Sendable {
     public static let apiKeyEnv = "SKYDIVE_LLM_API_KEY"
-    public static let keychainService = "nas-setup · ai · qwen4-api-key"
-    public static let keychainAccount = "ai"
+    /// The Keychain item is configurable (`LocalSettings.keychainItem`); this is the default.
+    public static let keychainService = "open-skydive"
+    public static let keychainAccount = "llm-api-key"
 
     public var baseURL: String?
     public var model: String?
     public var api: String?
     public var reasoningEffort: String?
     public var maxSteps: Int?
+    /// Send screenshot crops to the model (`SKYDIVE_SEND_SCREENSHOT=1`).
+    public var sendScreenshot = false
     /// Where the key came from ("env", "keychain" or nil); safe to display.
     public private(set) var apiKeySource: String?
     private var apiKey: String?
@@ -29,12 +32,20 @@ public struct LLMConfig: Sendable {
 
     public var hasAPIKey: Bool { apiKey != nil }
 
-    /// Resolves the key: env `SKYDIVE_LLM_API_KEY`, else (macOS) the login Keychain.
+    /// Resolves the key (env `SKYDIVE_LLM_API_KEY`, else the login Keychain) and the endpoint
+    /// settings (env `SKYDIVE_LLM_*`, else the app's defaults `LLMBaseURL`, `LLMModel`, `LLMAPI`,
+    /// `ReasoningEffort`). The HUD app passes an empty environment: it trusts only its defaults.
     public static func resolve(environment: [String: String] = ProcessInfo.processInfo.environment) -> LLMConfig {
         var c = LLMConfig()
+        c.baseURL = LocalSettings.value(env: "SKYDIVE_LLM_BASE_URL", key: "LLMBaseURL", environment: environment)
+        c.model = LocalSettings.value(env: "SKYDIVE_LLM_MODEL", key: "LLMModel", environment: environment)
+        c.api = LocalSettings.value(env: "SKYDIVE_LLM_API", key: "LLMAPI", environment: environment)
+        c.reasoningEffort = LocalSettings.value(env: "SKYDIVE_REASONING_EFFORT", key: "ReasoningEffort",
+                                                environment: environment)
         if let k = environment[apiKeyEnv], !k.isEmpty {
             c.apiKey = k; c.apiKeySource = "env"
-        } else if let k = keychainPassword(service: keychainService, account: keychainAccount) {
+        } else if case let item = LocalSettings.keychainItem(environment: environment),
+                  let k = keychainPassword(service: item.service, account: item.account) {
             c.apiKey = k; c.apiKeySource = "keychain"
         }
         return c
@@ -49,6 +60,7 @@ public struct LLMConfig: Sendable {
         if let v = api { env["SKYDIVE_LLM_API"] = v }
         if let v = reasoningEffort { env["SKYDIVE_REASONING_EFFORT"] = v }
         if let v = maxSteps { env["SKYDIVE_MAX_STEPS"] = String(v) }
+        if sendScreenshot { env["SKYDIVE_SEND_SCREENSHOT"] = "1" }
         if let k = apiKey { env[Self.apiKeyEnv] = k }
         return env
     }

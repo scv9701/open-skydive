@@ -57,8 +57,22 @@ else
   echo "== no signing identity found: ad-hoc signature (permissions reset on each rebuild)"
   SIGN=(-s -)
 fi
-codesign --force "${SIGN[@]}" "$APP/Contents/MacOS/skydive-agent"
-codesign --force "${SIGN[@]}" --identifier "$BUNDLE_ID" "$APP"
+# Hardened runtime: no DYLD_* injection or unsigned libraries in a process that holds
+# Accessibility / Screen Recording. The microphone then needs its entitlement (voice input).
+ENT="$(mktemp -t skydive-ent).plist"
+cat > "$ENT" <<'ENTPLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.device.audio-input</key>
+  <true/>
+</dict>
+</plist>
+ENTPLIST
+codesign --force --options runtime "${SIGN[@]}" "$APP/Contents/MacOS/skydive-agent"
+codesign --force --options runtime --entitlements "$ENT" "${SIGN[@]}" --identifier "$BUNDLE_ID" "$APP"
+rm -f "$ENT"
 codesign --verify --verbose=1 "$APP"
 
 if [[ "${1:-}" == "--install" ]]; then

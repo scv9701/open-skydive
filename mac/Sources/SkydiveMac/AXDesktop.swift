@@ -156,11 +156,34 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
         return false
     }
 
+    /// Apps the agent never reads or acts in: terminals and script runners (typed text runs
+    /// code), password stores and Keychain (secrets would go to the LLM), and System Settings.
+    /// Matched by bundle id prefix. The core also asks before `open_app` of such an app.
+    public static let blockedBundleIds = [
+        "com.apple.Terminal", "com.googlecode.iterm2", "dev.warp.", "net.kovidgoyal.kitty",
+        "org.alacritty", "io.alacritty", "com.github.wez.wezterm", "com.mitchellh.ghostty",
+        "co.zeit.hyper", "com.apple.ScriptEditor", "com.apple.Automator", "com.apple.shortcuts",
+        "com.apple.keychainaccess", "com.apple.Passwords", "com.1password.", "com.agilebits.",
+        "com.bitwarden.", "com.lastpass.", "com.dashlane.", "com.apple.systempreferences",
+        "com.apple.SystemPreferences", "com.apple.Settings", "com.apple.ActivityMonitor",
+        "com.apple.SecurityAgent", "com.apple.loginwindow",
+    ]
+
+    public static func isBlocked(_ app: NSRunningApplication?) -> Bool {
+        guard let id = app?.bundleIdentifier else { return false }
+        return blockedBundleIds.contains { id.hasPrefix($0) }
+    }
+
     public func observe() async -> Observation {
         guard let app = currentTarget() else {
             return Observation(app: "", ui: [], note: "no frontmost application")
         }
         let appName = app.localizedName ?? app.bundleIdentifier ?? "pid \(app.processIdentifier)"
+        if Self.isBlocked(app) {
+            lock.withLock { elementMap = [:]; frameMap = [:]; webIds = [] }
+            return Observation(app: appName, ui: [],
+                               note: "\(appName) is blocked for the agent (it can run commands or holds secrets); ask the user to do this step")
+        }
         let axApp = AXUIElementCreateApplication(app.processIdentifier)
         _ = AXUIElementSetMessagingTimeout(axApp, 1.0) // Chromium builds a page's tree lazily: first queries can be slow
         await exposeWebContent(axApp, pid: app.processIdentifier)
@@ -349,6 +372,12 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
 
     public func perform(_ action: Action) async -> ActionOutcome {
         switch action.kind {
+        case .wait, .done, .ask, .openApp: break
+        default:
+            // Never type, press keys or click into a blocked app, whatever the model was told.
+            if Self.isBlocked(currentTarget()) { return .failure("the frontmost app is blocked for the agent") }
+        }
+        switch action.kind {
         case .click(let target):
             guard let el = element(target) else { return .failure("unknown target \(target)") }
             // Web content: a real click. AXPress is not a user gesture to the page, so a link that
@@ -360,12 +389,14 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
             }
             if AXUIElementPerformAction(el, "AXPress" as CFString) == .success { return .success }
             // Text fields etc. often have no AXPress: focus + real click at the center.
-            _ = AXUIElementSetAttributeValue(el, "AXFocused" as CFString, kCFBooleanTrue)
-            guard let f = frame(target) ?? Self.frame(of: el) else {
-                return .failure("AXPress failed and \(target) has no frame")
+            let focused = AXUIElementSetAttributeValue(el, "AXFocused" as CFString, kCFBooleanTrue) == .success
+            // A coordinate click only where a hit test finds this element: an overlay or another
+            // window must never receive it.
+            if let p = Self.verifiedClickPoint(for: el) {
+                Self.click(at: p)
+                return .success
             }
-            Self.click(at: CGPoint(x: f.midX, y: f.midY))
-            return .success
+            return focused ? .success : .failure("\(target) cannot be pressed and is covered or off-screen")
 
         case .typeText(let text):
             await focusTargetIfNeeded()
@@ -415,7 +446,9 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
     /// the app still has is valid too.
     private func element(_ id: String) -> AXUIElement? {
         lock.lock(); defer { lock.unlock() }
-        return elementMap[id] ?? elementById[id]
+        // Only ids of the latest observation: an element seen on an earlier screen (scrolled away,
+        // in a closed panel) must not be pressable by id. `elementById` only keeps ids stable.
+        return elementMap[id]
     }
 
     private func frame(_ id: String) -> CGRect? {
@@ -660,10 +693,16 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
 
     /// Opens or activates the app; returns its pid on success.
     static func openApp(named name: String) async -> (ActionOutcome, pid_t?) {
+        // An app name, not a path: "../../Downloads/Evil" must not launch an arbitrary bundle.
+        guard !name.isEmpty, name.count <= 100, !name.contains("/"), !name.contains(".."),
+              !name.contains(":"), !name.hasPrefix("~") else {
+            return (.failure("not an application name: \(name)"), nil)
+        }
         let lower = name.lowercased()
         if let running = NSWorkspace.shared.runningApplications.first(where: {
             $0.localizedName?.lowercased() == lower && $0.activationPolicy == .regular
         }) {
+            if isBlocked(running) { return (.failure("\(name) is blocked for the agent"), nil) }
             await activate(running)
             return (.success, running.processIdentifier)
         }
@@ -673,6 +712,9 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
         guard let url = dirs.map({ URL(fileURLWithPath: $0).appendingPathComponent("\(name).app") })
             .first(where: { fm.fileExists(atPath: $0.path) }) else {
             return (.failure("application not found: \(name)"), nil)
+        }
+        if let id = Bundle(url: url)?.bundleIdentifier, blockedBundleIds.contains(where: { id.hasPrefix($0) }) {
+            return (.failure("\(name) is blocked for the agent"), nil)
         }
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true

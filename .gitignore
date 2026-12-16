@@ -1,2 +1,15 @@
 .DS_Store
 /dist/
+# never commit local logs, env files, keys or signing material
+*.log
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.cer
+*.mobileprovision
+*.provisionprofile
+xcuserdata/
+.idea/
+.vscode/

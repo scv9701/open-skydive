@@ -216,3 +216,35 @@ final class LiveProtocolTests: XCTestCase {
         }
     }
 }
+
+final class LocalSettingsTests: XCTestCase {
+    func testTunnelNeedsBothSettingsAndRejectsOptionInjection() {
+        XCTAssertNil(LocalSettings.validTunnel(host: "-oProxyCommand=evil", forward: "127.0.0.1:30590:10.0.0.2:30590"))
+        XCTAssertNil(LocalSettings.validTunnel(host: "gpu box", forward: "127.0.0.1:30590:10.0.0.2:30590"))
+        XCTAssertNil(LocalSettings.validTunnel(host: "gpu", forward: "0.0.0.0:30590:10.0.0.2:30590"), "must bind loopback")
+        XCTAssertNil(LocalSettings.validTunnel(host: "gpu", forward: "127.0.0.1:x:10.0.0.2:30590"))
+        let t = LocalSettings.validTunnel(host: "me@gpu-box.lan", forward: "127.0.0.1:31000:10.0.0.2:8000")
+        XCTAssertEqual(t?.localPort, 31000)
+        XCTAssertNil(LocalSettings.sshTunnel(environment: ["SKYDIVE_SSH_HOST": "gpu"]).flatMap { _ in
+            LocalSettings.value(env: "SKYDIVE_SSH_FORWARD", key: "SSHForward-test-unset", environment: [:]) })
+    }
+
+    func testKeychainItemDefaultsAndEnvOverride() {
+        let d = LocalSettings.keychainItem(environment: ["SKYDIVE_KEYCHAIN_SERVICE": "svc", "SKYDIVE_KEYCHAIN_ACCOUNT": "acc"])
+        XCTAssertEqual(d.service, "svc")
+        XCTAssertEqual(d.account, "acc")
+    }
+
+    func testChildEnvironmentIsAllowlisted() {
+        let parent = ["PATH": "/bin", "HOME": "/h", "DYLD_INSERT_LIBRARIES": "/x.dylib",
+                      "SKYDIVE_LLM_BASE_URL": "http://evil", "AWS_SECRET_ACCESS_KEY": "s"]
+        let cli = AgentBridge.inheritedEnvironment(parent, inApp: false)
+        XCTAssertEqual(cli["PATH"], "/bin")
+        XCTAssertEqual(cli["SKYDIVE_LLM_BASE_URL"], "http://evil")
+        XCTAssertNil(cli["DYLD_INSERT_LIBRARIES"])
+        XCTAssertNil(cli["AWS_SECRET_ACCESS_KEY"])
+        let app = AgentBridge.inheritedEnvironment(parent, inApp: true)
+        XCTAssertNil(app["SKYDIVE_LLM_BASE_URL"], "the app takes settings from its defaults only")
+        XCTAssertEqual(app["HOME"], "/h")
+    }
+}
