@@ -169,11 +169,16 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
         "com.apple.SecurityAgent", "com.apple.loginwindow", "com.apple.Console",
         // Editors and IDEs run code and open terminals.
         "com.apple.dt.Xcode", "com.microsoft.VSCode", "com.vscodium", "com.todesktop.230313mzl4w4u92",
-        "dev.zed.Zed", "com.jetbrains.", "com.sublimetext.", "com.panic.Nova",
+        "dev.zed.Zed", "com.jetbrains.", "com.google.android.studio", "com.sublimetext.",
+        "com.panic.Nova",
     ]
 
     public static func isBlocked(_ app: NSRunningApplication?) -> Bool {
-        guard let id = app?.bundleIdentifier else { return false }
+        isBlocked(bundleId: app?.bundleIdentifier)
+    }
+
+    public static func isBlocked(bundleId: String?) -> Bool {
+        guard let id = bundleId else { return false }
         return blockedBundleIds.contains { id.hasPrefix($0) }
     }
 

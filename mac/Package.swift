@@ -18,6 +18,6 @@ let package = Package(
         .executableTarget(name: "skydive", dependencies: ["SkydiveKit", "SkydiveMac"]),
         // SwiftUI HUD (macOS only; prints a notice elsewhere).
         .executableTarget(name: "SkydiveApp", dependencies: ["SkydiveKit", "SkydiveMac"]),
-        .testTarget(name: "SkydiveKitTests", dependencies: ["SkydiveKit"]),
+        .testTarget(name: "SkydiveKitTests", dependencies: ["SkydiveKit", "SkydiveMac"]),
     ]
 )
