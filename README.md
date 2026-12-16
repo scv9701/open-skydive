@@ -231,3 +231,7 @@ CLI는 셸 환경변수(`SKYDIVE_LLM_BASE_URL`, `SKYDIVE_LLM_MODEL`, `SKYDIVE_LL
 (cd mac && swift build && swift test)
 bash scripts/e2e.sh          # Swift ↔ Rust ↔ mock LLM, 라이브 모드 통합 테스트 포함
 ```
+
+## 라이선스
+
+[MIT](LICENSE)
