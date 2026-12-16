@@ -130,8 +130,9 @@ Pipelining saves roughly `(N-1) × per-line decode time` per step compared with 
   arrows, ⌘C/V/Z/F/L/T…); or when `open_app` names a sensitive app. The confirm dialog defaults to
   **Deny**.
 - **Blocked apps (host):** Terminal and other terminals, Script Editor, Automator, Shortcuts,
-  Keychain Access, Passwords and password managers, System Settings, Activity Monitor and the
-  login/security agents are never observed or acted on: the observation comes back empty with a
+  Keychain Access, Passwords and password managers, System Settings, Activity Monitor, Console,
+  code editors and IDEs (Xcode, VS Code, Cursor, JetBrains…) and the login/security agents are
+  never observed or acted on: the observation comes back empty with a
   note, and `perform` refuses while one is frontmost. `open_app` takes an app name only (no paths).
 - **Prompt injection:** on-screen text is untrusted data. In the timeline it is JSON-escaped
   (`<` → `\u003c`) or `<` is replaced with `‹`, so a page cannot close a tag and forge a user

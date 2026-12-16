@@ -62,7 +62,9 @@ pub const SENSITIVE_APPS: &[&str] = &[
     "terminal", "iterm", "warp", "kitty", "alacritty", "wezterm", "ghostty", "hyper",
     "script editor", "automator", "shortcuts", "keychain", "passwords", "1password",
     "bitwarden", "dashlane", "lastpass", "system settings", "system preferences",
-    "activity monitor", "console", "xcode", "visual studio code", "code",
+    "activity monitor", "console", "xcode", "visual studio code", "code", "vscodium", "cursor",
+    "zed", "intellij", "pycharm", "webstorm", "goland", "rustrover", "android studio",
+    "sublime text", "nova",
 ];
 
 /// Key combos that are safe to send without asking (editing and navigation). Everything else

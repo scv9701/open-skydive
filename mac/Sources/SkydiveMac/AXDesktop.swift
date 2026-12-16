@@ -166,7 +166,10 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
         "com.apple.keychainaccess", "com.apple.Passwords", "com.1password.", "com.agilebits.",
         "com.bitwarden.", "com.lastpass.", "com.dashlane.", "com.apple.systempreferences",
         "com.apple.SystemPreferences", "com.apple.Settings", "com.apple.ActivityMonitor",
-        "com.apple.SecurityAgent", "com.apple.loginwindow",
+        "com.apple.SecurityAgent", "com.apple.loginwindow", "com.apple.Console",
+        // Editors and IDEs run code and open terminals.
+        "com.apple.dt.Xcode", "com.microsoft.VSCode", "com.vscodium", "com.todesktop.230313mzl4w4u92",
+        "dev.zed.Zed", "com.jetbrains.", "com.sublimetext.", "com.panic.Nova",
     ]
 
     public static func isBlocked(_ app: NSRunningApplication?) -> Bool {

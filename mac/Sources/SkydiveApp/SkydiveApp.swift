@@ -115,10 +115,17 @@ final class HUDModel: ObservableObject {
         }
     }
 
-    /// `type "secret"` -> `type (6 chars)`. Greedy to the line's last quote: typed text is not
+    /// How an action appears in the log: typed text only as its length (it can be a password).
+    nonisolated static func loggable(_ action: Action) -> String {
+        if case .typeText(let t) = action.kind { return "type (\(t.count) chars)" }
+        return action.compactDescription
+    }
+
+    /// Backstop for any other line that quotes typed text: `type "secret"` -> `type (6 chars)`. Greedy to the line's last quote: typed text is not
     /// escaped in log lines, so a quote inside it must not end the match early.
     static func redactTyped(_ line: String) -> String {
-        guard let re = try? NSRegularExpression(pattern: #"type "(.*)""#) else { return line }
+        guard let re = try? NSRegularExpression(pattern: #"type "(.*)""#, options: .dotMatchesLineSeparators)
+        else { return line }
         var out = line
         for m in re.matches(in: line, range: NSRange(line.startIndex..., in: line)).reversed() {
             guard let whole = Range(m.range, in: line), let body = Range(m.range(at: 1), in: line) else { continue }
@@ -401,7 +408,7 @@ final class HUDModel: ObservableObject {
             post(line)
         case .actionExecuted(_, let step, let action, let outcome, let at, _):
             let now = Date()
-            let line = "[\(at) ms] step \(step): \(action.compactDescription) \(outcome.ok ? "ok" : "FAIL \(outcome.error ?? "")")"
+            let line = "[\(at) ms] step \(step): \(Self.loggable(action)) \(outcome.ok ? "ok" : "FAIL \(outcome.error ?? "")")"
             Task { @MainActor in
                 if !self.firstActionSeen {
                     self.firstActionSeen = true
@@ -414,7 +421,7 @@ final class HUDModel: ObservableObject {
         case .confirmWithdrawn(let id):
             post("confirm \(id) withdrawn (the agent no longer waits for it)")
         case .actionDropped(_, let step, let action, let reason):
-            post("step \(step): \(action.compactDescription) DROPPED (\(reason))")
+            post("step \(step): \(Self.loggable(action)) DROPPED (\(reason))")
         case .metrics(let m):
             post("  ttft \(m.ttftMs) ms, first action \(m.firstActionMs.map(String.init) ?? "-") ms, total \(m.totalMs) ms")
         case .log(let level, let message) where level != "debug":
