@@ -167,6 +167,15 @@ Core → host:
 it keep working. In live mode element ids are stable across observations as long as the host
 keeps them so; the core diffs by id.
 
+Security notes:
+- Everything that comes from the screen or the host (element JSON, app names, notes, error
+  messages) is escaped before it goes into the timeline (`<`/`>` as `\u003c`/`\u003e` in JSON,
+  `‹`/`›` elsewhere), so a page cannot close a tag and forge a `<said>`.
+- Action ids are unique for the whole session (`t{call}a{n}`), so a late `confirm` or
+  `action_result` for an earlier action can never be taken for a new one. When an interrupt or a
+  takeover drops a pending confirmation, the core ignores any later answer to it; the host should
+  close its dialog when the state leaves `acting`.
+
 ## 4. Measured (real `qwen4-35b-a3b`, simulated desktop, 2026-12-16)
 
 `skydive-agent --sim --live` against the person's vLLM, `reasoning_effort=low` **[C]**:

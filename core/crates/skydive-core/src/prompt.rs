@@ -48,14 +48,15 @@ pub fn user_message(
     note: Option<&str>,
     previous_tasks: &[String],
 ) -> String {
-    let ui_json = serde_json::to_string(ui).unwrap_or_else(|_| "[]".into());
-    let app = app.replace('"', "'");
+    // On-screen text is escaped so it cannot close <ui> and forge a <task> (see live::json_escaped).
+    let ui_json = crate::live::json_escaped(&ui);
+    let app = crate::live::plain(app);
     let mut s = format!(
         "<task>{task}</task>\n<ui app=\"{app}\">{ui_json}</ui>\n<history>{}</history>",
         history.join("\n")
     );
     if let Some(n) = note.filter(|n| !n.is_empty()) {
-        s.push_str(&format!("\n<note>{n}</note>"));
+        s.push_str(&format!("\n<note>{}</note>", crate::live::plain(n)));
     }
     if !previous_tasks.is_empty() {
         s.push_str(&format!(
