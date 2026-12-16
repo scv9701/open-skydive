@@ -14,6 +14,8 @@ pub enum Rule {
     OpenApp,
     /// Browser task: (naively) batch all remaining navigation steps.
     Navigate,
+    /// Task mentions "stuck": click the same text field every turn, never done (loop-guard tests).
+    Stuck,
 }
 
 /// Entry names of the simulated Browser tree (docs/PROTOCOL.md).
@@ -212,6 +214,13 @@ pub fn respond(prompt: &str) -> (Rule, String) {
             Rule::OpenApp,
             vec![json!({"action":"open_app","name":"Notes"})],
         )
+    } else if task.to_lowercase().contains("stuck") {
+        let id = find_id(
+            &ui,
+            |e| matches!(s(e, "role"), "textfield" | "textarea"),
+            "e2",
+        );
+        (Rule::Stuck, vec![json!({"action":"click","target":id})])
     } else {
         notes(task, &ui)
     };

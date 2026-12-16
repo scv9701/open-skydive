@@ -45,8 +45,44 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
 
     // MARK: Observe
 
+    /// The app actions go to: the frontmost app with a normal window, never this process (the
+    /// HUD). Remembered so that clicking the HUD (e.g. Stop) does not make it the target.
+    private var targetPid: pid_t?
+
+    /// Front-most regular app by on-screen window order (layer 0), skipping this process.
+    /// Window order is read fresh from the window server, unlike
+    /// `NSWorkspace.frontmostApplication`, which lags behind activations made from a background
+    /// thread. Needs no Screen Recording permission (only owner pid and layer are read).
+    static func frontmostAppPid() -> pid_t? {
+        let me = ProcessInfo.processInfo.processIdentifier
+        let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        if let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] {
+            for w in list {
+                guard (w[kCGWindowLayer as String] as? Int) == 0,
+                      let pid = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                      pid != me,
+                      let app = NSRunningApplication(processIdentifier: pid),
+                      app.activationPolicy == .regular else { continue }
+                return pid
+            }
+        }
+        if let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != me {
+            return app.processIdentifier
+        }
+        return nil
+    }
+
+    private func currentTarget() -> NSRunningApplication? {
+        if let pid = Self.frontmostAppPid(), let app = NSRunningApplication(processIdentifier: pid) {
+            lock.withLock { targetPid = pid }
+            return app
+        }
+        let remembered = lock.withLock { targetPid }
+        return remembered.flatMap { NSRunningApplication(processIdentifier: $0) }.flatMap { $0.isTerminated ? nil : $0 }
+    }
+
     public func observe() async -> Observation {
-        guard let app = NSWorkspace.shared.frontmostApplication else {
+        guard let app = currentTarget() else {
             return Observation(app: "", ui: [], note: "no frontmost application")
         }
         let appName = app.localizedName ?? app.bundleIdentifier ?? "pid \(app.processIdentifier)"
@@ -57,44 +93,99 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
         if let win = Self.elementAttr(axApp, "AXFocusedWindow") ?? Self.elementAttr(axApp, "AXMainWindow") {
             root = win
         }
+        let visible = Self.frame(of: root).map(Self.rounded)
 
+        struct Found { var element: Element; var ax: AXUIElement; var frame: CGRect? }
+        var found: [Found] = []
+        var candidates: [ElementBudget.Candidate] = []
+        var visited = 0
+        var skippedOffscreen = 0
+        // Iterative DFS, preserving visual (child) order. `inWeb`: below an AXWebArea;
+        // `labeledParent`: the label of the enclosing link/button, whose own text children
+        // would only repeat it.
+        var stack: [(el: AXUIElement, depth: Int, inWeb: Bool, labeledParent: String?)] = [(root, 0, false, nil)]
+        while let item = stack.popLast(), found.count < maxElements * 3, visited < 4000 {
+            visited += 1
+            let el = item.el
+            let rawRole = Self.stringAttr(el, "AXRole") ?? "AXUnknown"
+            let role = Self.compactRole(rawRole)
+            let frame = Self.frame(of: el)
+            let rect = frame.map(Self.rounded)
+            if item.depth > 0, !ElementBudget.isOnScreen(rect, visible: visible) {
+                skippedOffscreen += 1
+                continue // scrolled out of view: neither it nor its children are clickable now
+            }
+            var label = Self.label(of: el)
+            let value = Self.valueString(el)
+            if label.isEmpty, Self.textBearingRoles.contains(role) {
+                label = ElementBudget.derivedLabel(fromTexts: Self.descendantTexts(el, depth: 3))
+            }
+            let repeatsParent = role == "statictext" && item.labeledParent.map { parent in
+                let text = (value ?? label).trimmingCharacters(in: .whitespacesAndNewlines)
+                return text.isEmpty || parent.contains(text)
+            } == true
+
+            if !repeatsParent, Self.isInteresting(role: role, label: label, value: value) {
+                var e = Element(id: "", role: role, label: label, value: value)
+                e.frame = rect
+                if let enabled = Self.boolAttr(el, "AXEnabled"), !enabled { e.enabled = false }
+                found.append(Found(element: e, ax: el, frame: frame))
+                candidates.append(.init(inWeb: item.inWeb))
+            }
+            if item.depth < maxDepth, let children = Self.children(el) {
+                let inWeb = item.inWeb || role == "webarea"
+                let labeledParent = Self.textBearingRoles.contains(role) && !label.isEmpty ? label : item.labeledParent
+                for child in children.reversed() {
+                    stack.append((child, item.depth + 1, inWeb, labeledParent))
+                }
+            }
+        }
+
+        let keep = ElementBudget.select(candidates, max: maxElements)
         var elements: [Element] = []
         var map: [String: AXUIElement] = [:]
         var frames: [String: CGRect] = [:]
-        var visited = 0
-        // Iterative DFS, preserving visual (child) order.
-        var stack: [(AXUIElement, Int)] = [(root, 0)]
-        while let item = stack.popLast(), elements.count < maxElements, visited < 3000 {
-            let (el, depth) = item
-            visited += 1
-            let rawRole = Self.stringAttr(el, "AXRole") ?? "AXUnknown"
-            let role = Self.compactRole(rawRole)
-            let label = Self.label(of: el)
-            let value = Self.valueString(el)
-            let frame = Self.frame(of: el)
-
-            if Self.isInteresting(role: role, label: label, value: value) {
-                let id = "e\(elements.count + 1)"
-                var e = Element(id: id, role: role, label: label, value: value)
-                if let f = frame {
-                    e.frame = [f.origin.x, f.origin.y, f.size.width, f.size.height].map { (Double($0) * 10).rounded() / 10 }
-                    frames[id] = f
-                }
-                if let enabled = Self.boolAttr(el, "AXEnabled"), !enabled { e.enabled = false }
-                elements.append(e)
-                map[id] = el
-            }
-            if depth < maxDepth, let children = Self.children(el) {
-                for child in children.reversed() { stack.append((child, depth + 1)) }
-            }
+        for i in keep {
+            var e = found[i].element
+            e.id = "e\(elements.count + 1)"
+            map[e.id] = found[i].ax
+            if let f = found[i].frame { frames[e.id] = f }
+            elements.append(e)
         }
 
         lock.withLock { elementMap = map; frameMap = frames }
 
         var obs = Observation(app: appName, ui: elements)
-        if elements.count >= maxElements { obs.note = "truncated to \(maxElements) elements" }
+        var notes: [String] = []
+        if found.count > keep.count {
+            notes.append("showing \(keep.count) of \(found.count)+ elements (page content first)")
+        }
+        if skippedOffscreen > 0 { notes.append("elements scrolled out of view are hidden; scroll to reach them") }
+        if !notes.isEmpty { obs.note = notes.joined(separator: "; ") }
         if screenshots { obs.screenshotPngB64 = await Self.screenshotPNGBase64() }
         return obs
+    }
+
+    /// Roles whose name browsers expose as child static texts.
+    static let textBearingRoles: Set<String> = ["link", "button", "menuitem", "tab", "cell", "radiobutton", "checkbox"]
+
+    /// Static-text values below `el`, in order, at most `depth` levels down.
+    static func descendantTexts(_ el: AXUIElement, depth: Int) -> [String] {
+        guard depth > 0, let children = children(el) else { return [] }
+        var out: [String] = []
+        for c in children.prefix(8) {
+            if stringAttr(c, "AXRole") == "AXStaticText" {
+                if let v = stringAttr(c, "AXValue") ?? stringAttr(c, "AXTitle") { out.append(v) }
+            } else {
+                out += descendantTexts(c, depth: depth - 1)
+            }
+            if out.count >= 4 { break }
+        }
+        return out
+    }
+
+    static func rounded(_ f: CGRect) -> [Double] {
+        [f.origin.x, f.origin.y, f.size.width, f.size.height].map { (Double($0) * 10).rounded() / 10 }
     }
 
     // MARK: Perform
@@ -113,11 +204,13 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
             return .success
 
         case .typeText(let text):
+            await focusTargetIfNeeded()
             Self.typeUnicode(text)
             return .success
 
         case .key(let keys):
             guard let (code, flags) = Self.parseKeyCombo(keys) else { return .failure("cannot parse key combo \(keys)") }
+            await focusTargetIfNeeded()
             Self.pressKey(code, flags: flags)
             return .success
 
@@ -134,7 +227,9 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
             return .success
 
         case .openApp(let name):
-            return await Self.openApp(named: name)
+            let (outcome, pid) = await Self.openApp(named: name)
+            if let pid { lock.withLock { targetPid = pid } }
+            return outcome
 
         case .wait, .done, .ask:
             return .success
@@ -142,6 +237,15 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
         case .unknown(let n):
             return .failure("unsupported action \(n)")
         }
+    }
+
+    /// Keystrokes go to whichever app is active. If that is this process (the user just clicked
+    /// the HUD), hand focus back to the target app first.
+    private func focusTargetIfNeeded() async {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier,
+              let pid = lock.withLock({ targetPid }),
+              let app = NSRunningApplication(processIdentifier: pid) else { return }
+        await Self.activate(app)
     }
 
     private func element(_ id: String) -> AXUIElement? {
@@ -302,32 +406,53 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
 
     // MARK: Apps
 
-    static func openApp(named name: String) async -> ActionOutcome {
+    /// Brings `app` to the front. `activate(options:)` is only a request since macOS 14 and is
+    /// ignored when this process is not active (it was: "open_app Chrome" left System Settings in
+    /// front three times), so go through Launch Services like a Dock click, then wait until its
+    /// window is actually front-most.
+    static func activate(_ app: NSRunningApplication) async {
+        if let url = app.bundleURL {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            _ = try? await NSWorkspace.shared.openApplication(at: url, configuration: config)
+        } else {
+            app.activate()
+        }
+        await waitUntilFront(app.processIdentifier)
+    }
+
+    static func waitUntilFront(_ pid: pid_t, timeout: TimeInterval = 2) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline, frontmostAppPid() != pid {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+    }
+
+    /// Opens or activates the app; returns its pid on success.
+    static func openApp(named name: String) async -> (ActionOutcome, pid_t?) {
         let lower = name.lowercased()
         if let running = NSWorkspace.shared.runningApplications.first(where: {
-            $0.localizedName?.lowercased() == lower
+            $0.localizedName?.lowercased() == lower && $0.activationPolicy == .regular
         }) {
-            running.activate(options: [.activateIgnoringOtherApps])
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            return .success
+            await activate(running)
+            return (.success, running.processIdentifier)
         }
         let fm = FileManager.default
         let dirs = ["/Applications", "/System/Applications", "/System/Applications/Utilities",
                     NSHomeDirectory() + "/Applications"]
         guard let url = dirs.map({ URL(fileURLWithPath: $0).appendingPathComponent("\(name).app") })
             .first(where: { fm.fileExists(atPath: $0.path) }) else {
-            return .failure("application not found: \(name)")
+            return (.failure("application not found: \(name)"), nil)
         }
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
-        let error: String? = await withCheckedContinuation { cont in
-            NSWorkspace.shared.openApplication(at: url, configuration: config) { _, err in
-                cont.resume(returning: err.map { "\($0.localizedDescription)" })
-            }
+        do {
+            let app = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
+            await waitUntilFront(app.processIdentifier, timeout: 5) // let the window appear
+            return (.success, app.processIdentifier)
+        } catch {
+            return (.failure(error.localizedDescription), nil)
         }
-        if let error { return .failure(error) }
-        try? await Task.sleep(nanoseconds: 800_000_000) // let the window appear
-        return .success
     }
 
     // MARK: Screenshot

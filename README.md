@@ -59,6 +59,22 @@ to the Rust core through its environment only. See `docs/PROTOCOL.md` for all `S
   agent alive between voice commands; "New conversation" (or `/reset` in `skydive --interactive`)
   clears it. CLI: repeat `--task`, or `--interactive`.
 
+## Real-app robustness
+
+From the first voice runs on a real Mac (Chrome + naver.com):
+
+- **Loop guard**: the same actions on the same elements (compared by role + label, since ids change
+  every observation) three turns in a row add a warning to the history; five stop the task as
+  `stuck: …` instead of clicking one link until `max_steps`. History lines name the element:
+  `{"action":"click","target":"e65"} [link "뉴스"] -> ok`.
+- **Web pages**: elements scrolled out of view are dropped, and page content (below `AXWebArea`)
+  gets the element budget ahead of browser tabs/toolbars (40 kept). Links whose name is only in
+  child texts get that text as their label.
+- **Target app**: the window server's front-most regular window, never the HUD itself, so clicking
+  Stop does not make the agent look at its own panel. `open_app` activates through Launch Services
+  (`activate(options:)` is ignored for background callers since macOS 14) and waits for the window.
+- **Stop**: actions the agent had already sent are dropped once Stop is pressed.
+
 ## Status
 
 - Verified (Linux CI-like box): `cargo test` (26), `cargo clippy` clean, `swift build` + `swift test` (16),

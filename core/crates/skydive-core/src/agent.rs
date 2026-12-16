@@ -67,6 +67,10 @@ pub struct Agent {
 }
 
 const MAX_HISTORY: usize = 40;
+/// Consecutive turns with the same actions on the same elements before the model is warned.
+const REPEAT_WARN: u32 = 2;
+/// ... and before the task is stopped as stuck.
+const REPEAT_STOP: u32 = 4;
 
 fn ms(since: Instant) -> u64 {
     since.elapsed().as_millis() as u64
@@ -138,6 +142,8 @@ impl Agent {
         let mut history: Vec<String> = Vec::new();
         let mut seq = 0u64;
         let mut step = 0u32;
+        let mut last_sig: Vec<String> = Vec::new();
+        let mut repeats = 0u32;
         io.send(CoreMsg::log(LogLevel::Info, format!("task: {task}")))
             .await?;
 
@@ -199,10 +205,47 @@ impl Agent {
                 screenshot_png_b64: shot,
                 history: past_turns,
             };
-            let (end, dispatched) = self
+            let (end, dispatched, sig) = self
                 .run_turn(io, step, prompt, &ui, &mut task, &mut history)
                 .await?;
             self.remember_turn(compact, dispatched);
+            if matches!(end, TurnEnd::Continue) {
+                // Loop guard: the same actions on the same elements, turn after turn, mean the
+                // model is not seeing the effect it expects (wrong element, page not changing).
+                if !sig.is_empty() && sig == last_sig {
+                    repeats += 1;
+                } else {
+                    repeats = 0;
+                }
+                if repeats >= REPEAT_STOP {
+                    let what = sig.join(", ");
+                    io.send(CoreMsg::log(
+                        LogLevel::Warn,
+                        format!("stuck: repeated {what} {} times", repeats + 1),
+                    ))
+                    .await?;
+                    return finish(
+                        io,
+                        false,
+                        format!(
+                            "stuck: repeated {what} {} times without reaching the goal",
+                            repeats + 1
+                        ),
+                        step,
+                    )
+                    .await;
+                }
+                if repeats >= REPEAT_WARN {
+                    history.push(format!(
+                        "(WARNING: you have now done {} {} times in a row and the task is still not done. \
+                         It is not working: do NOT repeat it. Pick a different element (check its label), \
+                         scroll to find the right one, or ask the user.)",
+                        sig.join(", "),
+                        repeats + 1
+                    ));
+                }
+                last_sig = sig;
+            }
             if history.len() > MAX_HISTORY {
                 history.drain(..history.len() - MAX_HISTORY);
             }
@@ -232,12 +275,13 @@ impl Agent {
         ui: &[Element],
         task: &mut String,
         history: &mut Vec<String>,
-    ) -> anyhow::Result<(TurnEnd, String)> {
+    ) -> anyhow::Result<(TurnEnd, String, Vec<String>)> {
         let reobserve = self.llm.config().reobserve_after_nav;
         let mut t = Turn {
             reobserve,
             cut_after_nav: false,
             dispatched: Vec::new(),
+            sig: Vec::new(),
             step,
             ui,
             t0: Instant::now(),
@@ -316,6 +360,7 @@ impl Agent {
                         return Ok((
                             TurnEnd::Failed("timed out waiting for host reply".into()),
                             t.dispatched.join("\n"),
+                            Vec::new(),
                         ));
                     }
                 }
@@ -339,15 +384,16 @@ impl Agent {
                     }
                 }
                 Ev::Host(None) | Ev::Host(Some(HostMsg::Shutdown)) => {
-                    return Ok((TurnEnd::Shutdown, t.dispatched.join("\n")))
+                    return Ok((TurnEnd::Shutdown, t.dispatched.join("\n"), Vec::new()))
                 }
                 Ev::Host(Some(HostMsg::ActionResult { id, ok, error })) => {
                     if let Some(a) = t.in_flight.remove(&id) {
+                        let what = format!("{}{}", a.to_json(), target_note(&a, ui));
                         let line = if ok {
-                            format!("{} -> ok", a.to_json())
+                            format!("{what} -> ok")
                         } else {
                             t.any_failed = true;
-                            format!("{} -> FAILED: {}", a.to_json(), error.unwrap_or_default())
+                            format!("{what} -> FAILED: {}", error.unwrap_or_default())
                         };
                         history.push(line);
                     }
@@ -393,12 +439,13 @@ impl Agent {
         }
 
         let dispatched = t.dispatched.join("\n");
+        let sig = std::mem::take(&mut t.sig);
         if t.cut_after_nav && t.terminal.is_none() && !t.interrupted {
             history.push(
                 "(batch cut after a screen-changing action; plan the rest from the new UI)".into(),
             );
         }
-        Ok((t.finish_end(history), dispatched))
+        Ok((t.finish_end(history), dispatched, sig))
     }
 }
 
@@ -439,6 +486,9 @@ struct Turn<'a> {
     cut_after_nav: bool,
     /// Action lines actually dispatched (and the terminal one), for conversation memory.
     dispatched: Vec<String>,
+    /// What this turn did, by element role/label rather than id (ids change per observation),
+    /// for the loop guard. Waits are left out.
+    sig: Vec<String>,
     step: u32,
     ui: &'a [Element],
     t0: Instant,
@@ -529,6 +579,9 @@ impl Turn<'_> {
             self.emitted += 1;
         }
         self.dispatched.push(a.to_json());
+        if !matches!(a.kind, ActionKind::Wait { .. }) {
+            self.sig.push(signature(&a, self.ui));
+        }
         io.send(CoreMsg::Action {
             id: id.clone(),
             step: self.step,
@@ -585,6 +638,35 @@ pub fn changes_screen(a: &Action, ui: &[Element]) -> bool {
     }
 }
 
+/// ` [link "뉴스"]` for actions that name an element, so the history (and the conversation
+/// memory, which has no UI tree) says what was actually clicked.
+pub fn target_note(a: &Action, ui: &[Element]) -> String {
+    let target = match &a.kind {
+        ActionKind::Click { target } => Some(target),
+        ActionKind::Scroll { target, .. } => target.as_ref(),
+        _ => None,
+    };
+    let Some(e) = target.and_then(|t| ui.iter().find(|e| &e.id == t)) else {
+        return String::new();
+    };
+    let name = if e.label.is_empty() {
+        e.value.as_deref().unwrap_or("")
+    } else {
+        &e.label
+    };
+    let name: String = name.chars().take(40).collect();
+    format!(" [{} \"{}\"]", e.role, name.replace('"', "'"))
+}
+
+/// An action described independently of element ids: `click link "뉴스"`.
+pub fn signature(a: &Action, ui: &[Element]) -> String {
+    let mut v = serde_json::to_value(&a.kind).unwrap_or_default();
+    if let Some(o) = v.as_object_mut() {
+        o.remove("target");
+    }
+    format!("{}{}", v, target_note(a, ui))
+}
+
 fn apply_interrupt(task: &mut String, history: &mut Vec<String>, text: &str) {
     task.push_str("\nUser correction: ");
     task.push_str(text.trim());
@@ -604,4 +686,29 @@ async fn finish<I: Io>(
     })
     .await?;
     Ok(RunOutcome::Finished { ok, summary, steps })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn act(json: &str) -> Action {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn signature_ignores_ids_and_names_the_element() {
+        let ui1 = vec![Element::new("e65", "link", "뉴스", None)];
+        let ui2 = vec![Element::new("e70", "link", "뉴스", None)];
+        let a1 = act(r#"{"action":"click","target":"e65"}"#);
+        let a2 = act(r#"{"action":"click","target":"e70"}"#);
+        assert_eq!(signature(&a1, &ui1), signature(&a2, &ui2));
+        assert_eq!(signature(&a1, &ui1), r#"{"action":"click"} [link "뉴스"]"#);
+        assert_eq!(target_note(&a1, &ui1), r#" [link "뉴스"]"#);
+        // unknown target / no target: no note
+        assert_eq!(target_note(&a1, &ui2), "");
+        let t = act(r#"{"action":"type","text":"hi"}"#);
+        assert_eq!(target_note(&t, &ui1), "");
+        assert_eq!(signature(&t, &ui1), r#"{"action":"type","text":"hi"}"#);
+    }
 }

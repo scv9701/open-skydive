@@ -261,3 +261,26 @@ async fn follow_up_tasks_share_memory() {
     a.reset();
     assert_eq!(a.memory_len(), 0);
 }
+
+/// A model that keeps clicking the same element is warned after 3 identical turns and stopped
+/// after 5, instead of looping until `max_steps` (seen live: "뉴스를 눌러줘" clicked one link 9 times).
+#[tokio::test]
+async fn repeated_action_is_stopped() {
+    let url = start_mock(None).await;
+    let a = agent(url, ApiMode::OpenAi, None);
+    let mut io = SimIo::new(true);
+    let out = a.run_task(&mut io, "stuck: keep clicking").await.unwrap();
+    let RunOutcome::Finished { ok, summary, steps } = out else {
+        panic!("{out:?}")
+    };
+    assert!(!ok);
+    assert!(summary.starts_with("stuck:"), "{summary}");
+    assert!(summary.contains(r#"[textfield "Note body"]"#), "names the element: {summary}");
+    assert_eq!(steps, 5);
+    let clicks = io
+        .events
+        .iter()
+        .filter(|e| matches!(e, CoreMsg::Action { .. }))
+        .count();
+    assert_eq!(clicks, 5);
+}

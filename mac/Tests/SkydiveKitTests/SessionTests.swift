@@ -258,3 +258,41 @@ final class EventLog: @unchecked Sendable {
     var all: [SessionEvent] { lock.lock(); defer { lock.unlock() }; return events }
     func count(where f: (SessionEvent) -> Bool) -> Int { all.filter(f).count }
 }
+
+/// Records performed actions; each takes `delay` (like a real click + UI settle).
+final class SlowDesktop: Desktop, @unchecked Sendable {
+    private let inner = SimulatedDesktop()
+    private let lock = NSLock()
+    private var _performed: [Action] = []
+    var performed: [Action] { lock.withLock { _performed } }
+    let delayNs: UInt64
+    init(delayMs: UInt64) { delayNs = delayMs * 1_000_000 }
+    func observe() async -> Observation { await inner.observe() }
+    func perform(_ action: Action) async -> ActionOutcome {
+        lock.withLock { _performed.append(action) }
+        try? await Task.sleep(nanoseconds: delayNs)
+        return await inner.perform(action)
+    }
+}
+
+final class SessionCancelTests: XCTestCase {
+    /// Stop mid-batch: actions the agent already sent must not run after the stop
+    /// (seen live: "step 10: open_app Google Chrome" right after "stopped").
+    func testCancelStopsQueuedActions() async {
+        let agent = FakeAgent()
+        let desktop = SlowDesktop(delayMs: 300)
+        let session = Session(transport: agent, desktop: desktop, confirm: { _, _ in false })
+        let run = Task { try await session.run(task: "메모에 '안녕 Skydive' 라고 쓰고 저장해줘") }
+        try? await Task.sleep(nanoseconds: 100_000_000) // first click is in progress
+        run.cancel()
+        do {
+            _ = try await run.value
+            XCTFail("expected cancellation")
+        } catch is CancellationError {
+        } catch {
+            XCTFail("unexpected \(error)")
+        }
+        XCTAssertEqual(desktop.performed.count, 1, "\(desktop.performed)")
+        XCTAssertFalse(session.running)
+    }
+}

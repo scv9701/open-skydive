@@ -245,8 +245,11 @@ final class HUDModel: ObservableObject {
             do {
                 let r = try await session.run(task: taskText)
                 self?.post("finished ok=\(r.ok): \(r.summary) (\(r.elapsedMs) ms)")
+            } catch is CancellationError {
+                // Stop was pressed; stop() already logged it.
             } catch {
-                self?.post("error: \(error)")
+                // After Stop the agent is killed on purpose: its broken pipe is not news.
+                if !Task.isCancelled { self?.post("error: \(error)") }
                 if case SessionError.agentExited = error { agentGone = true }
             }
             await MainActor.run {

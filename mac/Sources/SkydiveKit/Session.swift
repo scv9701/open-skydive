@@ -109,6 +109,9 @@ public final class Session: @unchecked Sendable {
         try transport.send(.start(task: task))
 
         while let event = await iterator.next() {
+            // Stopped (the caller cancelled its task): nothing more may touch the desktop, even
+            // actions the agent had already sent; they would run after the user pressed Stop.
+            if Task.isCancelled { throw CancellationError() }
             switch event {
             case .ready(let model, let baseURL):
                 onEvent(.ready(model: model, baseURL: baseURL))
@@ -122,6 +125,7 @@ public final class Session: @unchecked Sendable {
 
             case .action(let id, let step, let action):
                 let r = await execute(id: id, step: step, action: action)
+                if Task.isCancelled { throw CancellationError() }
                 if r.fresh { executedCount += 1; if !r.result.ok { failedCount += 1 } }
                 try transport.send(.actionResult(r.result))
 
@@ -155,6 +159,7 @@ public final class Session: @unchecked Sendable {
                 onEvent(.unknownMessage(type: type))
             }
         }
+        if Task.isCancelled { throw CancellationError() }
         // Stream ended (agent exited). Prefer the error the agent reported, if any.
         if let agentError { throw SessionError.agentError(agentError) }
         throw SessionError.agentExited
@@ -171,6 +176,7 @@ public final class Session: @unchecked Sendable {
         case .done, .ask:
             outcome = .success // terminal markers; the core ends the turn
         default:
+            if Task.isCancelled { return (ActionResult(id: id, ok: false, error: "cancelled"), false) }
             outcome = await desktop.perform(action)
         }
         let result = ActionResult(id: id, ok: outcome.ok, error: outcome.error)
