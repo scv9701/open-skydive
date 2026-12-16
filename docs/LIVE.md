@@ -188,6 +188,21 @@ Host implementation notes (mac/, `LiveSession`, `FrameDiffer`, `ScreenWatcher`, 
 - `mac/Tests/.../LiveIntegrationTests` runs Swift `LiveSession` against the real Rust core and the
   mock LLM (spoken command, follow-up, takeover, next command); `scripts/e2e.sh` runs it.
 
+Findings from the first real-screen run ("뉴스 눌러줘" on naver.com in Chrome):
+- Chromium exposes a page's accessibility tree only after an assistive technology asks; the host
+  sets `AXManualAccessibility` (Chrome answers "unsupported" but turns the tree on) and waits for
+  an `AXWebArea` the first time. Automation-launched Chrome instances (Playwright) may still show
+  only the browser chrome.
+- `AXPress` on a web link is not a user gesture: a link that opens a new tab "succeeded" and did
+  nothing. Elements inside web content get a real click when they are visibly on top.
+- `type` with `\n` posted a newline character instead of Return, so a typed URL was never
+  submitted, and the model took the text in the address bar as success. `\n`/`\t` now press
+  Return/Tab, and the prompt says typed text is not proof that it took effect.
+- With several displays the target is the app with keyboard focus; the screen watcher covers the
+  main display only, so changes on other displays report no regions.
+- Result after the fixes, one session: "뒤로 가줘" (2 steps) then "뉴스 눌러줘": one click, first
+  action 411 ms after the command, TTFT 241 ms on the warm timeline.
+
 ## 4. Measured (real `qwen4-35b-a3b`, simulated desktop, 2026-12-16)
 
 `skydive-agent --sim --live` against the person's vLLM, `reasoning_effort=low` **[C]**:

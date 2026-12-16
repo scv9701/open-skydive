@@ -129,7 +129,7 @@ final class HUDModel: ObservableObject {
         let ax = AXDesktop.isTrusted(prompt: promptAX)
         let key = LLMConfig.resolve().apiKeySource ?? "missing"
         let tunnel = LLMTunnel.isNeeded() ? (LLMTunnel.isUp() ? "up" : "down") : "n/a"
-        let screen = screenWatching ? "watching" : (ScreenWatcher.hasPermission ? "off" : "not allowed")
+        let screen = screenWatching ? "watching" : (ScreenWatcher.hasPermission ? "off" : "not allowed?")
         status = "Accessibility: \(ax ? "ok" : "NOT allowed")  ·  API key: \(key)  ·  tunnel: \(tunnel)  ·  screen: \(screen)  ·  speech: \(voice.supportsOnDevice ? "on-device" : "server") ko-KR"
     }
 
@@ -137,28 +137,27 @@ final class HUDModel: ObservableObject {
 
     /// Starts the screen watcher if Screen Recording is already allowed. Never prompts: the
     /// system dialog only comes from the explicit "Enable screen watching" button.
-    func startScreenWatching() async {
-        guard !screenWatching, ScreenWatcher.hasPermission else { refreshStatus(); return }
+    func startScreenWatching(probe: Bool = false) async {
+        guard !screenWatching, probe || ScreenWatcher.hasPermission else { refreshStatus(); return }
         let w = watcher ?? ScreenWatcher()
         watcher = w
-        if await w.start() {
+        if await w.start(probe: probe) {
             desktop.watcher = w
             screenWatching = true
             append("screen watching on (\(w.fps) fps, changed regions + settle)")
+        } else if probe {
+            append("Screen Recording is not allowed yet (\(w.error ?? "capture failed")): System Settings > Privacy & Security > Screen Recording, enable Open Skydive, then press this button again")
         } else {
             append("screen watching failed: \(w.error ?? "unknown error")")
         }
         refreshStatus()
     }
 
-    /// The "Enable screen watching" button: asks for Screen Recording, then starts watching.
+    /// The "Enable screen watching" button: asks for Screen Recording if the preflight says it is
+    /// missing, then tries to capture anyway (the preflight can be stale on recent macOS).
     func enableScreenWatching() {
-        if !ScreenWatcher.hasPermission, !ScreenWatcher.requestPermission() {
-            append("Screen Recording is not allowed yet: System Settings > Privacy & Security > Screen Recording, enable OpenSkydive, then restart the app")
-            refreshStatus()
-            return
-        }
-        Task { await startScreenWatching() }
+        if !ScreenWatcher.hasPermission { ScreenWatcher.requestPermission() }
+        Task { await startScreenWatching(probe: true) }
     }
 
     /// Real mouse/keyboard use in other apps while the agent acts takes control back.

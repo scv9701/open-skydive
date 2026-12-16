@@ -20,6 +20,8 @@ struct Options {
     var voice = false
     var voiceFile: String?
     var locale = "ko-KR"
+    /// Print what the agent would see of the frontmost app (JSON) and exit.
+    var observe = false
 }
 
 let usage = """
@@ -36,6 +38,7 @@ usage: skydive (--task "..." [--task "..."]... | --voice | --voice-file PATH | -
   --yes              auto-approve irreversible actions (otherwise prompt y/N)
   --agent-path PATH  skydive-agent binary (default: $SKYDIVE_AGENT_PATH,
                      ../core/target/debug/skydive-agent, then PATH)
+  --observe          (macOS) print the observation of the frontmost app as JSON and exit
   --screenshot       attach a screenshot to observations (macOS 14+, Screen Recording)
 
 LLM config is read by the core from SKYDIVE_LLM_* env vars; the API key comes from
@@ -62,6 +65,7 @@ func parseArgs(_ args: [String]) -> Options {
         case "--voice": o.voice = true
         case "--voice-file": o.voiceFile = value()
         case "--locale": o.locale = value()
+        case "--observe": o.observe = true
         case "--help", "-h": print(usage); exit(0)
         default:
             if a.hasPrefix("--task=") { o.tasks.append(String(a.dropFirst(7))) }
@@ -124,6 +128,15 @@ func resolveAgentPath(_ explicit: String?) -> URL? { AgentLocator.find(explicit:
 struct SkydiveCLI {
     static func main() async {
         let opts = parseArgs(CommandLine.arguments)
+        #if os(macOS)
+        if opts.observe {
+            let obs = await AXDesktop(screenshots: false).observe()
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.prettyPrinted, .withoutEscapingSlashes]
+            print(String(decoding: (try? enc.encode(HostMessage.observation(obs))) ?? Data(), as: UTF8.self))
+            exit(0)
+        }
+        #endif
         var speechEnd: Date?
         var tasks = opts.tasks.filter { !$0.isEmpty }
         #if os(macOS)

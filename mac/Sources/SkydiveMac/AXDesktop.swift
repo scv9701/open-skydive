@@ -26,6 +26,8 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
     private let lock = NSLock()
     private var elementMap: [String: AXUIElement] = [:]
     private var frameMap: [String: CGRect] = [:]
+    /// Ids of elements inside web content (below an AXWebArea) in the last observation.
+    private var webIds: Set<String> = []
     private var _watcher: ScreenWatcher?
 
     // Stable ids (LIVE.md §2.4): an element keeps its id for as long as the app keeps the
@@ -106,13 +108,62 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
         return remembered.flatMap { NSRunningApplication(processIdentifier: $0) }.flatMap { $0.isTerminated ? nil : $0 }
     }
 
+    static let debugWalk = ProcessInfo.processInfo.environment["SKYDIVE_AX_DEBUG"] != nil
+
+    /// Pids whose web content we already asked to expose.
+    private var webExposed: Set<pid_t> = []
+
+    /// Chromium (Chrome, Edge, Arc, Electron apps) builds the accessibility tree of web pages
+    /// only when an assistive technology asks: without this a page is just the browser chrome,
+    /// so "click 뉴스" had nothing to click. `AXManualAccessibility` is Chromium's switch for it;
+    /// Chrome answers "attribute unsupported" yet turns the tree on, so the result is ignored
+    /// (other apps really ignore it). The tree is built asynchronously: the first time for an
+    /// app, poll until its window has more than a handful of elements (at most ~1.5 s).
+    private func exposeWebContent(_ axApp: AXUIElement, pid: pid_t) async {
+        let err = AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        let first = lock.withLock { webExposed.insert(pid).inserted }
+        if Self.debugWalk { FileHandle.standardError.write(Data("manual a11y set: \(err.rawValue) first=\(first) chromium=\(NSRunningApplication(processIdentifier: pid).map(Self.isChromium) ?? false)\n".utf8)) }
+        guard first, let app = NSRunningApplication(processIdentifier: pid), Self.isChromium(app) else { return }
+        for _ in 0..<15 {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            let has = Self.hasWebArea(axApp)
+            if Self.debugWalk { FileHandle.standardError.write(Data("web area: \(has)\n".utf8)) }
+            if has { return }
+        }
+    }
+
+    /// Chromium-based apps ship the Chromium framework (Electron, Chrome, Edge, Brave, Arc...).
+    static func isChromium(_ app: NSRunningApplication) -> Bool {
+        if let id = app.bundleIdentifier,
+           ["com.google.Chrome", "com.microsoft.edgemac", "com.brave.Browser", "company.thebrowser.Browser",
+            "com.vivaldi.Vivaldi", "com.operasoftware.Opera"].contains(where: { id.hasPrefix($0) }) { return true }
+        guard let url = app.bundleURL?.appendingPathComponent("Contents/Frameworks") else { return false }
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: url.path)) ?? []
+        return names.contains { $0.contains("Electron Framework") || $0.contains("Chromium") || $0.contains("Framework.framework") && $0.contains("Chrome") }
+    }
+
+    /// True once the focused window has an AXWebArea within a few levels (bounded walk).
+    static func hasWebArea(_ axApp: AXUIElement) -> Bool {
+        guard let win = elementAttr(axApp, "AXFocusedWindow") ?? elementAttr(axApp, "AXMainWindow") else { return false }
+        var queue: [(AXUIElement, Int)] = [(win, 0)]
+        var seen = 0
+        while !queue.isEmpty, seen < 400 {
+            let (el, d) = queue.removeFirst()
+            seen += 1
+            if stringAttr(el, "AXRole") == "AXWebArea" { return true }
+            if d < 12 { queue.append(contentsOf: (children(el) ?? []).map { ($0, d + 1) }) }
+        }
+        return false
+    }
+
     public func observe() async -> Observation {
         guard let app = currentTarget() else {
             return Observation(app: "", ui: [], note: "no frontmost application")
         }
         let appName = app.localizedName ?? app.bundleIdentifier ?? "pid \(app.processIdentifier)"
         let axApp = AXUIElementCreateApplication(app.processIdentifier)
-        _ = AXUIElementSetMessagingTimeout(axApp, 0.5)
+        _ = AXUIElementSetMessagingTimeout(axApp, 1.0) // Chromium builds a page's tree lazily: first queries can be slow
+        await exposeWebContent(axApp, pid: app.processIdentifier)
 
         var root = axApp
         if let win = Self.elementAttr(axApp, "AXFocusedWindow") ?? Self.elementAttr(axApp, "AXMainWindow") {
@@ -136,6 +187,7 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
             let role = Self.compactRole(rawRole)
             let frame = Self.frame(of: el)
             let rect = frame.map(Self.rounded)
+            if Self.debugWalk { FileHandle.standardError.write(Data("\(String(repeating: " ", count: item.depth))\(rawRole) \(rect.map { "\($0)" } ?? "-") kids=\(Self.children(el)?.count ?? -1)\n".utf8)) }
             if item.depth > 0, !ElementBudget.isOnScreen(rect, visible: visible) {
                 skippedOffscreen += 1
                 continue // scrolled out of view: neither it nor its children are clickable now
@@ -170,6 +222,7 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
         var elements: [Element] = []
         var map: [String: AXUIElement] = [:]
         var frames: [String: CGRect] = [:]
+        var web: Set<String> = []
         lock.withLock {
             if idPid != app.processIdentifier {
                 idPid = app.processIdentifier
@@ -193,6 +246,7 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
                 e.id = id
                 map[id] = ax
                 if let f = found[i].frame { frames[id] = f }
+                if candidates[i].inWeb { web.insert(id) }
                 elements.append(e)
             }
             if idByElement.count > Self.maxRememberedIds {
@@ -201,6 +255,7 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
             }
             elementMap = map
             frameMap = frames
+            webIds = web
         }
 
         var obs = Observation(app: appName, ui: elements)
@@ -296,6 +351,14 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
         switch action.kind {
         case .click(let target):
             guard let el = element(target) else { return .failure("unknown target \(target)") }
+            // Web content: a real click. AXPress is not a user gesture to the page, so a link that
+            // opens a new tab (Naver's 뉴스) "succeeded" and did nothing. Only when the element is
+            // visibly on top at its center, so the click cannot land on another window.
+            if lock.withLock({ webIds.contains(target) }), let f = frame(target),
+               let pid = Self.pid(of: el), Self.topWindowOwner(at: CGPoint(x: f.midX, y: f.midY)) == pid {
+                Self.click(at: CGPoint(x: f.midX, y: f.midY))
+                return .success
+            }
             if AXUIElementPerformAction(el, "AXPress" as CFString) == .success { return .success }
             // Text fields etc. often have no AXPress: focus + real click at the center.
             _ = AXUIElementSetAttributeValue(el, "AXFocused" as CFString, kCFBooleanTrue)
@@ -307,7 +370,7 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
 
         case .typeText(let text):
             await focusTargetIfNeeded()
-            Self.typeUnicode(text)
+            Self.typeText(text)
             return .success
 
         case .key(let keys):
@@ -438,6 +501,26 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
         ev.post(tap: .cghidEventTap)
     }
 
+    static func pid(of el: AXUIElement) -> pid_t? {
+        var pid: pid_t = 0
+        return AXUIElementGetPid(el, &pid) == .success ? pid : nil
+    }
+
+    /// Owner of the topmost window containing `p` (screen points, top-left origin). Floating
+    /// windows (layer > 0, like this HUD) count: a real click there would hit them instead.
+    static func topWindowOwner(at p: CGPoint) -> pid_t? {
+        let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else { return nil }
+        for w in list {
+            guard let layer = w[kCGWindowLayer as String] as? Int, (0..<20).contains(layer),
+                  let alpha = w[kCGWindowAlpha as String] as? Double, alpha > 0,
+                  let b = w[kCGWindowBounds as String] as? NSDictionary,
+                  let r = CGRect(dictionaryRepresentation: b), r.contains(p) else { continue }
+            return (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
+        }
+        return nil
+    }
+
     static func moveMouse(to p: CGPoint) {
         let src = CGEventSource(stateID: .hidSystemState)
         post(CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left))
@@ -449,6 +532,26 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
         post(CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: p, mouseButton: .left))
         usleep(10_000)
         post(CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: p, mouseButton: .left))
+    }
+
+    /// Types text; `\n` and `\t` become real Return / Tab key presses. Posted as a Unicode
+    /// string they are just characters, so "url\n" filled the address bar without submitting it.
+    static func typeText(_ text: String) {
+        var run = ""
+        for ch in text {
+            switch ch {
+            case "\n", "\r", "\r\n":
+                if !run.isEmpty { typeUnicode(run); run = "" }
+                usleep(20_000)
+                pressKey(36, flags: []) // kVK_Return
+            case "\t":
+                if !run.isEmpty { typeUnicode(run); run = "" }
+                pressKey(48, flags: []) // kVK_Tab
+            default:
+                run.append(ch)
+            }
+        }
+        if !run.isEmpty { typeUnicode(run) }
     }
 
     /// Types arbitrary Unicode (incl. Hangul) independent of the keyboard layout.

@@ -60,10 +60,15 @@ public final class ScreenWatcher: NSObject, SCStreamOutput, SCStreamDelegate, @u
 
     /// Starts watching the main display. Returns false (and stays stopped) without Screen
     /// Recording permission or when capture cannot start.
+    ///
+    /// `probe`: try ScreenCaptureKit even when `CGPreflightScreenCaptureAccess` says no. On recent
+    /// macOS the preflight can stay false after the user allowed the app, and the capture call
+    /// itself is the real test. Only from an explicit user action: without permission the system
+    /// may show its prompt.
     @discardableResult
-    public func start() async -> Bool {
+    public func start(probe: Bool = false) async -> Bool {
         if isRunning { return true }
-        guard Self.hasPermission else {
+        guard probe || Self.hasPermission else {
             lock.withLock { lastError = "Screen Recording not allowed" }
             return false
         }
