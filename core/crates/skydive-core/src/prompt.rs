@@ -40,6 +40,22 @@ Rules:
 - Never repeat an action that the history shows already succeeded unless the UI shows it had no effect.
 "#;
 
+pub const COUPANG_SYSTEM_PROMPT: &str = include_str!("../../../../coupang-pilot/prompts/coupang-wing-system.md");
+
+/// Returns the active system prompt: `SKYDIVE_SYSTEM_PROMPT` env var if set,
+/// otherwise falls back to the compiled-in default.
+pub fn system_prompt() -> &'static str {
+    static PROMPT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let custom = PROMPT.get_or_init(|| {
+        std::env::var("SKYDIVE_SYSTEM_PROMPT").unwrap_or_default()
+    });
+    if custom.is_empty() {
+        SYSTEM_PROMPT
+    } else {
+        PROMPT.get().map(|s| s.as_str()).unwrap_or(SYSTEM_PROMPT)
+    }
+}
+
 /// Build the user message for one turn.
 pub fn user_message(
     task: &str,
