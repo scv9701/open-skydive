@@ -352,11 +352,10 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
         case .click(let target):
             guard let el = element(target) else { return .failure("unknown target \(target)") }
             // Web content: a real click. AXPress is not a user gesture to the page, so a link that
-            // opens a new tab (Naver's 뉴스) "succeeded" and did nothing. Only when the element is
-            // visibly on top at its center, so the click cannot land on another window.
-            if lock.withLock({ webIds.contains(target) }), let f = frame(target),
-               let pid = Self.pid(of: el), Self.topWindowOwner(at: CGPoint(x: f.midX, y: f.midY)) == pid {
-                Self.click(at: CGPoint(x: f.midX, y: f.midY))
+            // opens a new tab (Naver's 뉴스) "succeeded" and did nothing. Only when a hit test at
+            // the element's current center finds this very element (see verifiedClickPoint).
+            if lock.withLock({ webIds.contains(target) }), let p = Self.verifiedClickPoint(for: el) {
+                Self.click(at: p)
                 return .success
             }
             if AXUIElementPerformAction(el, "AXPress" as CFString) == .success { return .success }
@@ -499,6 +498,27 @@ public final class AXDesktop: Desktop, @unchecked Sendable {
         guard let ev else { return }
         ev.setIntegerValueField(.eventSourceUserData, value: syntheticEventTag)
         ev.post(tap: .cghidEventTap)
+    }
+
+    /// Where a real click on `el` would land on `el` itself, or nil (then AXPress is used).
+    /// The frame is read live, not taken from the observation: the page may have scrolled or an
+    /// overlay may have appeared since, and a coordinate click must never hit something the model
+    /// did not choose. Checks that no other window is on top there, and that the accessibility
+    /// hit test at that point returns `el` or one of its descendants.
+    static func verifiedClickPoint(for el: AXUIElement) -> CGPoint? {
+        guard let f = frame(of: el), f.width >= 1, f.height >= 1, let pid = pid(of: el) else { return nil }
+        let p = CGPoint(x: f.midX, y: f.midY)
+        guard topWindowOwner(at: p) == pid else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(app, Float(p.x), Float(p.y), &hit) == .success,
+              var node = hit else { return nil }
+        for _ in 0..<12 {
+            if CFEqual(node, el) { return p }
+            guard let parent = elementAttr(node, "AXParent") else { return nil }
+            node = parent
+        }
+        return nil
     }
 
     static func pid(of el: AXUIElement) -> pid_t? {

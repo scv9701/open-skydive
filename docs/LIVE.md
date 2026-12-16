@@ -194,7 +194,7 @@ Findings from the first real-screen run ("뉴스 눌러줘" on naver.com in Chro
   an `AXWebArea` the first time. Automation-launched Chrome instances (Playwright) may still show
   only the browser chrome.
 - `AXPress` on a web link is not a user gesture: a link that opens a new tab "succeeded" and did
-  nothing. Elements inside web content get a real click when they are visibly on top.
+  nothing. Elements inside web content get a real click, only when a hit test at their live center returns the element itself (else AXPress).
 - `type` with `\n` posted a newline character instead of Return, so a typed URL was never
   submitted, and the model took the text in the address bar as success. `\n`/`\t` now press
   Return/Tab, and the prompt says typed text is not proof that it took effect.
