@@ -62,6 +62,7 @@ mod macos {
     extern "C" {
         fn CFArrayGetCount(arr: CFTypeRef) -> isize;
         fn CFArrayGetValueAtIndex(arr: CFTypeRef, idx: isize) -> *const c_void;
+        fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     }
 
     fn ax_get_children(element: AXUIElementRef) -> Vec<AXUIElementRef> {
@@ -76,6 +77,7 @@ mod macos {
         for i in 0..count {
             let child = unsafe { CFArrayGetValueAtIndex(value, i) } as AXUIElementRef;
             if !child.is_null() {
+                unsafe { CFRetain(child as CFTypeRef) };
                 result.push(child);
             }
         }
@@ -130,15 +132,18 @@ mod macos {
         }
 
         let mut elements = Vec::new();
-        let mut stack: Vec<AXUIElementRef> = vec![app];
+        // app is the root; children pushed later are CFRetained by ax_get_children
+        let mut stack: Vec<(AXUIElementRef, bool)> = vec![(app, false)];
 
-        while let Some(el) = stack.pop() {
+        while let Some((el, retained)) = stack.pop() {
             if elements.len() >= MAX_ELEMENTS {
+                if retained { unsafe { CFRelease(el as CFTypeRef) }; }
                 break;
             }
 
             let role = ax_get_string(el, "AXRole").unwrap_or_default();
             if role.is_empty() {
+                if retained { unsafe { CFRelease(el as CFTypeRef) }; }
                 continue;
             }
 
@@ -154,8 +159,15 @@ mod macos {
 
             let children = ax_get_children(el);
             for child in children.into_iter().rev() {
-                stack.push(child);
+                stack.push((child, true));
             }
+
+            if retained { unsafe { CFRelease(el as CFTypeRef) }; }
+        }
+
+        // release any remaining retained elements on the stack
+        for (el, retained) in stack {
+            if retained { unsafe { CFRelease(el as CFTypeRef) }; }
         }
 
         unsafe { CFRelease(app as CFTypeRef) };
