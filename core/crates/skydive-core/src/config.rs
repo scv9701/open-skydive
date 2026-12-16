@@ -37,6 +37,10 @@ pub struct Config {
     pub reobserve_after_nav: bool,
     /// Earlier turns (user+assistant pairs) sent as conversation context.
     pub memory_turns: usize,
+    /// Live mode: timeline size (chars) that triggers compaction.
+    pub context_chars: usize,
+    /// Live mode: longest wait for the screen to settle after a screen-changing action.
+    pub settle_max_ms: u64,
 }
 
 impl fmt::Debug for Config {
@@ -53,6 +57,8 @@ impl fmt::Debug for Config {
             .field("send_screenshot", &self.send_screenshot)
             .field("reobserve_after_nav", &self.reobserve_after_nav)
             .field("memory_turns", &self.memory_turns)
+            .field("context_chars", &self.context_chars)
+            .field("settle_max_ms", &self.settle_max_ms)
             .finish()
     }
 }
@@ -74,6 +80,8 @@ impl Default for Config {
             send_screenshot: false,
             reobserve_after_nav: true,
             memory_turns: 16,
+            context_chars: 120_000,
+            settle_max_ms: 3000,
         }
     }
 }
@@ -123,6 +131,8 @@ impl Config {
                 Some("0" | "false" | "no")
             ),
             memory_turns: num("SKYDIVE_MEMORY_TURNS", d.memory_turns as u32)? as usize,
+            context_chars: (num("SKYDIVE_CONTEXT_CHARS", d.context_chars as u32)? as usize).max(4000),
+            settle_max_ms: num("SKYDIVE_SETTLE_MAX_MS", d.settle_max_ms as u32)? as u64,
         })
     }
 }

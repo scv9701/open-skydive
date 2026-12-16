@@ -17,32 +17,103 @@ pub enum LlmEvent {
     Text(String),
     /// Reasoning / thinking text (counted, never parsed for actions).
     Reasoning(String),
+    /// Token usage of the request: how much of the prompt the server's prefix cache covered.
+    Usage {
+        prompt_tokens: u64,
+        cached_tokens: u64,
+    },
 }
 
 pub type LlmStream = Pin<Box<dyn Stream<Item = anyhow::Result<LlmEvent>> + Send>>;
 
-/// A single-turn prompt: system text + one user message (+ optional screenshot).
+/// An image attached to a message.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Image {
+    /// `image/png` or `image/jpeg`.
+    pub mime: &'static str,
+    pub b64: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    User,
+    Assistant,
+}
+
+/// One chat message. Images are only sent when `SKYDIVE_SEND_SCREENSHOT` is on; they stay in the
+/// message so the request (and the server's prefix cache) is the same every time it is re-sent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatMsg {
+    pub role: Role,
+    pub text: String,
+    pub images: Vec<Image>,
+}
+
+impl ChatMsg {
+    pub fn user(text: impl Into<String>) -> Self {
+        ChatMsg {
+            role: Role::User,
+            text: text.into(),
+            images: Vec::new(),
+        }
+    }
+    pub fn assistant(text: impl Into<String>) -> Self {
+        ChatMsg {
+            role: Role::Assistant,
+            text: text.into(),
+            images: Vec::new(),
+        }
+    }
+}
+
+/// A request: system text + messages (ending with a user message).
 #[derive(Debug, Clone, Default)]
 pub struct Prompt {
     pub system: String,
-    pub user: String,
-    pub screenshot_png_b64: Option<String>,
-    /// Earlier turns `(user, assistant)`, oldest first, sent before `user` (multi-turn memory).
-    pub history: Vec<(String, String)>,
+    pub messages: Vec<ChatMsg>,
+    /// Overrides `SKYDIVE_MAX_TOKENS` (warm-up requests use 1).
+    pub max_tokens: Option<u32>,
 }
 
-fn history_messages(p: &Prompt) -> Vec<Value> {
-    let mut v = Vec::new();
-    for (u, a) in &p.history {
-        v.push(json!({"role": "user", "content": u}));
-        let a = if a.trim().is_empty() {
-            "(no actions)"
-        } else {
-            a.as_str()
-        };
-        v.push(json!({"role": "assistant", "content": a}));
+impl Prompt {
+    /// The v0.2 shape: earlier `(user, assistant)` turns, then one user message (+ screenshot).
+    pub fn single(
+        system: String,
+        user: String,
+        screenshot_png_b64: Option<String>,
+        history: Vec<(String, String)>,
+    ) -> Self {
+        let mut messages = Vec::new();
+        for (u, a) in history {
+            messages.push(ChatMsg::user(u));
+            let a = if a.trim().is_empty() {
+                "(no actions)".to_string()
+            } else {
+                a
+            };
+            messages.push(ChatMsg::assistant(a));
+        }
+        let mut last = ChatMsg::user(user);
+        if let Some(b64) = screenshot_png_b64 {
+            last.images.push(Image {
+                mime: "image/png",
+                b64,
+            });
+        }
+        messages.push(last);
+        Prompt {
+            system,
+            messages,
+            max_tokens: None,
+        }
     }
-    v
+}
+
+fn role_str(r: Role) -> &'static str {
+    match r {
+        Role::User => "user",
+        Role::Assistant => "assistant",
+    }
 }
 
 #[derive(Clone)]
@@ -78,23 +149,29 @@ impl LlmClient {
     /// Build the JSON request body (exposed for tests).
     pub fn request_body(&self, p: &Prompt) -> Value {
         let c = &self.cfg;
+        let with_images = |m: &ChatMsg| c.send_screenshot && !m.images.is_empty();
+        let max_tokens = p.max_tokens.unwrap_or(c.max_tokens);
         match c.api {
             ApiMode::OpenAi => {
-                let user_content = match (&p.screenshot_png_b64, c.send_screenshot) {
-                    (Some(img), true) => json!([
-                        {"type": "text", "text": p.user},
-                        {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{img}")}}
-                    ]),
-                    _ => json!(p.user),
-                };
                 let mut messages = vec![json!({"role": "system", "content": p.system})];
-                messages.extend(history_messages(p));
-                messages.push(json!({"role": "user", "content": user_content}));
+                for m in &p.messages {
+                    let content = if with_images(m) {
+                        let mut parts = vec![json!({"type": "text", "text": m.text})];
+                        for img in &m.images {
+                            parts.push(json!({"type": "image_url", "image_url": {"url": format!("data:{};base64,{}", img.mime, img.b64)}}));
+                        }
+                        json!(parts)
+                    } else {
+                        json!(m.text)
+                    };
+                    messages.push(json!({"role": role_str(m.role), "content": content}));
+                }
                 let mut body = json!({
                     "model": c.model,
                     "messages": messages,
                     "stream": true,
-                    "max_tokens": c.max_tokens,
+                    "stream_options": {"include_usage": true},
+                    "max_tokens": max_tokens,
                     "temperature": 0,
                 });
                 if !c.reasoning_effort.is_empty() {
@@ -106,21 +183,27 @@ impl LlmClient {
                 body
             }
             ApiMode::Anthropic => {
-                let user_content = match (&p.screenshot_png_b64, c.send_screenshot) {
-                    (Some(img), true) => json!([
-                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": img}},
-                        {"type": "text", "text": p.user}
-                    ]),
-                    _ => json!(p.user),
-                };
-                let mut messages = history_messages(p);
-                messages.push(json!({"role": "user", "content": user_content}));
+                let mut messages = Vec::new();
+                for m in &p.messages {
+                    let content = if with_images(m) {
+                        let mut parts: Vec<Value> = m
+                            .images
+                            .iter()
+                            .map(|img| json!({"type": "image", "source": {"type": "base64", "media_type": img.mime, "data": img.b64}}))
+                            .collect();
+                        parts.push(json!({"type": "text", "text": m.text}));
+                        json!(parts)
+                    } else {
+                        json!(m.text)
+                    };
+                    messages.push(json!({"role": role_str(m.role), "content": content}));
+                }
                 let mut body = json!({
                     "model": c.model,
                     "system": p.system,
                     "messages": messages,
                     "stream": true,
-                    "max_tokens": c.max_tokens,
+                    "max_tokens": max_tokens,
                     "temperature": 0,
                 });
                 if c.allow_han {
@@ -258,6 +341,15 @@ fn handle_line(line: &str, api: ApiMode, out: &mut VecDeque<anyhow::Result<LlmEv
                 out.push_back(Err(anyhow!("LLM stream error: {err}")));
                 return true;
             }
+            if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+                out.push_back(Ok(LlmEvent::Usage {
+                    prompt_tokens: u["prompt_tokens"].as_u64().unwrap_or(0),
+                    cached_tokens: u
+                        .pointer("/prompt_tokens_details/cached_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                }));
+            }
             if let Some(delta) = v.pointer("/choices/0/delta") {
                 for k in ["reasoning", "reasoning_content"] {
                     if let Some(t) = delta.get(k).and_then(text_of) {
@@ -288,6 +380,17 @@ fn handle_line(line: &str, api: ApiMode, out: &mut VecDeque<anyhow::Result<LlmEv
                 }
                 false
             }
+            Some("message_start") => {
+                if let Some(u) = v.pointer("/message/usage") {
+                    let input = u["input_tokens"].as_u64().unwrap_or(0);
+                    let cached = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
+                    out.push_back(Ok(LlmEvent::Usage {
+                        prompt_tokens: input + cached,
+                        cached_tokens: cached,
+                    }));
+                }
+                false
+            }
             Some("message_stop") => true,
             Some("error") => {
                 out.push_back(Err(anyhow!("LLM stream error: {}", v["error"])));
@@ -305,6 +408,19 @@ mod tests {
     async fn collect(chunks: Vec<&'static [u8]>, api: ApiMode) -> Vec<LlmEvent> {
         let s = futures::stream::iter(chunks.into_iter().map(Ok::<_, std::io::Error>));
         sse_events(s, api).map(|r| r.unwrap()).collect().await
+    }
+
+    #[tokio::test]
+    async fn openai_usage() {
+        let full = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11368,\"prompt_tokens_details\":{\"cached_tokens\":11337}}}\n\ndata: [DONE]\n";
+        let evs = collect(vec![full.as_bytes()], ApiMode::OpenAi).await;
+        assert_eq!(
+            evs,
+            vec![LlmEvent::Usage {
+                prompt_tokens: 11368,
+                cached_tokens: 11337
+            }]
+        );
     }
 
     #[tokio::test]
@@ -339,15 +455,15 @@ mod tests {
     #[test]
     fn request_bodies() {
         let mut cfg = Config::default();
-        let p = Prompt {
-            system: "S".into(),
-            user: "U".into(),
-            screenshot_png_b64: None,
-            history: vec![(
+        let p = Prompt::single(
+            "S".into(),
+            "U".into(),
+            Some("PNG".into()),
+            vec![(
                 "U0".into(),
                 "{\"action\":\"done\",\"summary\":\"x\"}".into(),
             )],
-        };
+        );
         let b = LlmClient::new(cfg.clone()).unwrap().request_body(&p);
         let roles: Vec<&str> = b["messages"]
             .as_array()
@@ -360,6 +476,19 @@ mod tests {
         assert_eq!(b["stream"], true);
         assert_eq!(b["max_tokens"], 1024);
         assert!(b.get("vllm_xargs").is_none());
+        // images only with SKYDIVE_SEND_SCREENSHOT
+        assert_eq!(b["messages"][3]["content"], "U");
+        let mut vis = cfg.clone();
+        vis.send_screenshot = true;
+        let b = LlmClient::new(vis).unwrap().request_body(&Prompt {
+            max_tokens: Some(1),
+            ..p.clone()
+        });
+        assert_eq!(b["max_tokens"], 1);
+        assert_eq!(
+            b["messages"][3]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,PNG"
+        );
         cfg.reasoning_effort.clear();
         cfg.allow_han = true;
         let b = LlmClient::new(cfg.clone()).unwrap().request_body(&p);

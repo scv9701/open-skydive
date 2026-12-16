@@ -29,3 +29,13 @@ else
   echo "swift not found; running the Rust-only sim (scripts/install-swift-linux.sh installs Swift on Linux)"
   "$SKYDIVE_AGENT_PATH" --sim --task "$TASK"
 fi
+
+if [[ $# -eq 0 ]]; then
+  echo "== live mode (v0.3): three utterances into one persistent session, user grabs the mouse in the first =="
+  "$SKYDIVE_AGENT_PATH" --sim --live --takeover-after 2 \
+    --task "README 열고 뒤로 가서 mac 폴더 열어줘" --task "뒤로 가서 docs 폴더 열어줘" \
+    --task "메모에 '다 했다' 라고 쓰고 저장해줘" >/dev/null || true
+  "$SKYDIVE_AGENT_PATH" --sim --live \
+    --task "README 열고 뒤로 가서 mac 폴더 열어줘" --task "뒤로 가서 docs 폴더 열어줘" \
+    --task "메모에 '다 했다' 라고 쓰고 저장해줘" >/dev/null
+fi

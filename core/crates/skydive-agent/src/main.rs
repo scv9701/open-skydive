@@ -5,7 +5,7 @@ use clap::Parser;
 use skydive_core::protocol::{CoreMsg, HostMsg, LogLevel};
 use skydive_core::sim::SimIo;
 use skydive_core::stdio::StdioIo;
-use skydive_core::{Agent, Config, Io, LlmClient, RunOutcome};
+use skydive_core::{Agent, Config, Io, LiveAgent, LlmClient, RunOutcome};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -29,6 +29,13 @@ struct Args {
     /// --sim: ...right after this many actions were executed.
     #[arg(long, default_value_t = 1, requires = "interrupt")]
     interrupt_after: usize,
+    /// --sim: live mode (protocol v0.3): each --task is spoken as an utterance into one
+    /// persistent session (a partial first, which triggers the warm-up, then the final text).
+    #[arg(long, requires = "sim")]
+    live: bool,
+    /// --sim --live: the user grabs the mouse after this many executed actions.
+    #[arg(long, requires = "live")]
+    takeover_after: Option<usize>,
 }
 
 fn main() -> std::process::ExitCode {
@@ -107,6 +114,14 @@ async fn run_bridge() -> anyhow::Result<bool> {
                     }
                 }
             }
+            // Live mode: one persistent session until the host goes away (docs/LIVE.md).
+            Some(m @ (HostMsg::Utterance { .. } | HostMsg::UserActivity { .. })) => {
+                eprintln!("[skydive-agent] live mode");
+                let mut live = LiveAgent::new(agent.llm().clone());
+                live.run(&mut io, Some(m)).await?;
+                eprintln!("[skydive-agent] shutdown");
+                return Ok(true);
+            }
             Some(HostMsg::Reset) => {
                 agent.reset();
                 eprintln!("[skydive-agent] conversation reset");
@@ -129,6 +144,9 @@ async fn run_sim(args: Args) -> anyhow::Result<bool> {
         anyhow::bail!("--sim requires --task \"...\"");
     }
     let agent = make_agent()?;
+    if args.live {
+        return run_sim_live(args, agent).await;
+    }
     let mut io = SimIo::new(!args.deny);
     io.echo = true;
     io.interrupt_after = args.interrupt.map(|t| (args.interrupt_after, t));
@@ -190,4 +208,58 @@ async fn run_sim(args: Args) -> anyhow::Result<bool> {
         }
     }
     Ok(all_ok)
+}
+
+async fn run_sim_live(args: Args, agent: Agent) -> anyhow::Result<bool> {
+    let tasks: Vec<&str> = args.task.iter().map(String::as_str).collect();
+    let mut io = SimIo::live(!args.deny, &tasks);
+    io.echo = true;
+    io.takeover_after = args.takeover_after;
+    let mut live = LiveAgent::new(agent.llm().clone());
+    live.run(&mut io, None).await?;
+    // let a warm-up request still in flight report its timing
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    eprintln!("---- open-skydive live sim summary ----");
+    let mut all_ok = true;
+    let mut goal = 0;
+    for e in &io.events {
+        match e {
+            CoreMsg::Metrics {
+                step,
+                ttft_ms,
+                first_action_ms,
+                total_ms,
+                actions,
+            } => {
+                let fa = first_action_ms
+                    .map(|v| format!("{v} ms"))
+                    .unwrap_or_else(|| "-".into());
+                eprintln!(
+                    "  step {step}: ttft {ttft_ms} ms, first action {fa}, total {total_ms} ms, {actions} action(s)"
+                );
+            }
+            CoreMsg::Log { message, .. } if message.contains("cached") => {
+                eprintln!("  {message}")
+            }
+            CoreMsg::Finished { summary, ok, steps } => {
+                goal += 1;
+                all_ok &= *ok;
+                eprintln!("[{goal}] ok={ok} steps={steps}: {summary}");
+            }
+            _ => {}
+        }
+    }
+    eprintln!(
+        "warm-ups: {}  compactions: {}  context: {} messages, ~{} chars",
+        live.warmups.load(std::sync::atomic::Ordering::SeqCst),
+        live.compactions,
+        live.timeline.messages.len(),
+        live.timeline.size()
+    );
+    eprintln!(
+        "front app: {}  note text: {:?}  status: {}  browser path: {}",
+        io.desktop.front, io.desktop.text, io.desktop.status, io.desktop.browser.path
+    );
+    Ok(all_ok && goal == args.task.len())
 }

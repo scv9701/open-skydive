@@ -246,6 +246,15 @@ pub struct SimIo {
     pub echo: bool,
     /// Inject `interrupt{text}` right after this many actions were executed.
     pub interrupt_after: Option<(usize, String)>,
+    /// Live mode: messages the "user" sends, one at a time whenever the core is not acting.
+    /// When it runs out while the core is idle, the host goes away (ends the run).
+    pub script: VecDeque<HostMsg>,
+    /// Live mode: send `user_activity{kind:"mouse"}` after this many executed actions.
+    pub takeover_after: Option<usize>,
+    live: bool,
+    idle: bool,
+    /// After a takeover the host drops actions until the core leaves `acting`.
+    paused: bool,
     executed: usize,
     inbox: VecDeque<HostMsg>,
 }
@@ -258,9 +267,32 @@ impl SimIo {
             approve_confirms,
             echo: false,
             interrupt_after: None,
+            script: VecDeque::new(),
+            takeover_after: None,
+            live: false,
+            idle: true,
+            paused: false,
             executed: 0,
             inbox: VecDeque::new(),
         }
+    }
+
+    /// A live-mode host that will say each of `utterances` (a partial first, then the final text).
+    pub fn live(approve_confirms: bool, utterances: &[&str]) -> Self {
+        let mut io = SimIo::new(approve_confirms);
+        io.live = true;
+        for u in utterances {
+            let partial: String = u.chars().take(3).collect();
+            io.script.push_back(HostMsg::Utterance {
+                text: partial,
+                is_final: false,
+            });
+            io.script.push_back(HostMsg::Utterance {
+                text: u.to_string(),
+                is_final: true,
+            });
+        }
+        io
     }
 }
 
@@ -272,13 +304,31 @@ impl Io for SimIo {
             out.flush()?;
         }
         match &msg {
-            CoreMsg::RequestObservation { seq } => self.inbox.push_back(HostMsg::Observation {
-                seq: *seq,
-                app: self.desktop.app().to_string(),
-                ui: self.desktop.ui(),
-                screenshot_png_b64: None,
-                note: None,
-            }),
+            CoreMsg::RequestObservation { seq, .. } => {
+                self.inbox.push_back(HostMsg::Observation {
+                    seq: *seq,
+                    app: self.desktop.app().to_string(),
+                    ui: self.desktop.ui(),
+                    screenshot_png_b64: None,
+                    note: None,
+                    regions: None,
+                    crops: None,
+                    settled_ms: None,
+                })
+            }
+            CoreMsg::State { state } => {
+                self.idle = *state != crate::protocol::LiveState::Acting;
+                if self.idle {
+                    self.paused = false;
+                }
+            }
+            CoreMsg::Action { id, .. } if self.paused => {
+                self.inbox.push_back(HostMsg::ActionResult {
+                    id: id.clone(),
+                    ok: false,
+                    error: Some("paused by user".into()),
+                });
+            }
             CoreMsg::Action { id, action, .. } => {
                 let r = self.desktop.apply(action);
                 self.inbox.push_back(HostMsg::ActionResult {
@@ -293,6 +343,12 @@ impl Io for SimIo {
                             .push_back(HostMsg::Interrupt { text: text.clone() });
                     }
                 }
+                if self.takeover_after == Some(self.executed) {
+                    self.paused = true;
+                    self.inbox.push_back(HostMsg::UserActivity {
+                        kind: "mouse".into(),
+                    });
+                }
             }
             CoreMsg::ConfirmRequest { id, .. } => self.inbox.push_back(HostMsg::Confirm {
                 id: id.clone(),
@@ -305,11 +361,15 @@ impl Io for SimIo {
     }
 
     async fn recv(&mut self) -> Option<HostMsg> {
-        match self.inbox.pop_front() {
-            Some(m) => Some(m),
-            // Nothing to say until the core sends something: never resolve.
-            None => std::future::pending().await,
+        if let Some(m) = self.inbox.pop_front() {
+            return Some(m);
         }
+        if self.live && self.idle {
+            // The next thing the user says; none left = the host goes away.
+            return self.script.pop_front();
+        }
+        // Nothing to say until the core sends something: never resolve.
+        std::future::pending().await
     }
 }
 

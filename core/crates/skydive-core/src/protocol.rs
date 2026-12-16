@@ -114,6 +114,15 @@ pub enum HostMsg {
         screenshot_png_b64: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
+        /// Live mode: screen areas (`[x,y,w,h]`, points) that changed since the previous observation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        regions: Option<Vec<[f64; 4]>>,
+        /// Live mode: JPEG crops of changed regions (vision models).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        crops: Option<Vec<Crop>>,
+        /// How long the host waited for the screen to settle before reading it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settled_ms: Option<u64>,
     },
     ActionResult {
         id: String,
@@ -131,6 +140,31 @@ pub enum HostMsg {
     /// Forget the conversation memory (multi-turn context across tasks).
     Reset,
     Shutdown,
+    /// Live mode (v0.3): user speech or a typed command. `final: false` = speech has started;
+    /// the text may still change and is used only to prepare (observe + prefill).
+    Utterance {
+        text: String,
+        #[serde(rename = "final")]
+        is_final: bool,
+    },
+    /// Live mode: real user input (`mouse` / `keyboard`) or the Stop button (`stop`): pause.
+    UserActivity { kind: String },
+}
+
+/// A JPEG crop of a screen region.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Crop {
+    pub rect: [f64; 4],
+    pub jpeg_b64: String,
+}
+
+/// Live-mode state reported to the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveState {
+    Idle,
+    Acting,
+    Paused,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +185,11 @@ pub enum CoreMsg {
     },
     RequestObservation {
         seq: u64,
+        /// Live mode: wait until the screen stops changing before reading it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        settle: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_wait_ms: Option<u64>,
     },
     Action {
         id: String,
@@ -182,9 +221,21 @@ pub enum CoreMsg {
     Error {
         message: String,
     },
+    /// Live mode state change.
+    State {
+        state: LiveState,
+    },
 }
 
 impl CoreMsg {
+    pub fn request_observation(seq: u64) -> Self {
+        CoreMsg::RequestObservation {
+            seq,
+            settle: false,
+            max_wait_ms: None,
+        }
+    }
+
     pub fn log(level: LogLevel, message: impl Into<String>) -> Self {
         CoreMsg::Log {
             level,
@@ -264,7 +315,49 @@ mod tests {
             line,
             r#"{"type":"action","id":"s1a1","step":1,"action":{"action":"key","keys":"cmd+s"}}"#
         );
-        let line = CoreMsg::RequestObservation { seq: 1 }.to_line();
+        let line = CoreMsg::request_observation(1).to_line();
         assert_eq!(line, r#"{"type":"request_observation","seq":1}"#);
+        let line = CoreMsg::RequestObservation {
+            seq: 2,
+            settle: true,
+            max_wait_ms: Some(3000),
+        }
+        .to_line();
+        assert_eq!(
+            line,
+            r#"{"type":"request_observation","seq":2,"settle":true,"max_wait_ms":3000}"#
+        );
+        assert_eq!(
+            CoreMsg::State {
+                state: LiveState::Paused
+            }
+            .to_line(),
+            r#"{"type":"state","state":"paused"}"#
+        );
+        let m: HostMsg =
+            serde_json::from_str(r#"{"type":"utterance","text":"뉴스","final":false}"#).unwrap();
+        assert_eq!(
+            m,
+            HostMsg::Utterance {
+                text: "뉴스".into(),
+                is_final: false
+            }
+        );
+        let m: HostMsg = serde_json::from_str(
+            r#"{"type":"observation","seq":4,"app":"A","ui":[],"regions":[[0,0,10,10]],"crops":[{"rect":[0,0,10,10],"jpeg_b64":"x"}],"settled_ms":250}"#,
+        )
+        .unwrap();
+        let HostMsg::Observation {
+            regions, crops, settled_ms, ..
+        } = m
+        else {
+            panic!()
+        };
+        assert_eq!(regions.unwrap()[0], [0.0, 0.0, 10.0, 10.0]);
+        assert_eq!(crops.unwrap()[0].jpeg_b64, "x");
+        assert_eq!(settled_ms, Some(250));
+        let m: HostMsg =
+            serde_json::from_str(r#"{"type":"user_activity","kind":"mouse"}"#).unwrap();
+        assert_eq!(m, HostMsg::UserActivity { kind: "mouse".into() });
     }
 }

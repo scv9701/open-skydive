@@ -284,3 +284,138 @@ async fn repeated_action_is_stopped() {
         .count();
     assert_eq!(clicks, 5);
 }
+
+// ---- live mode (protocol v0.3, docs/LIVE.md) ----
+
+use skydive_core::protocol::LiveState;
+use skydive_core::LiveAgent;
+
+fn live_agent(base_url: String, context_chars: Option<usize>) -> LiveAgent {
+    let mut cfg = Config {
+        base_url,
+        ..Default::default()
+    };
+    if let Some(c) = context_chars {
+        cfg.context_chars = c;
+    }
+    let mut a = LiveAgent::new(LlmClient::new(cfg).unwrap());
+    a.host_timeout = Duration::from_secs(10);
+    a.llm_idle_timeout = Duration::from_secs(10);
+    a.recorded = Some(Vec::new());
+    a
+}
+
+fn finished(io: &SimIo) -> Vec<(bool, String)> {
+    io.events
+        .iter()
+        .filter_map(|e| match e {
+            CoreMsg::Finished { ok, summary, .. } => Some((*ok, summary.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Several spoken commands in one session: follow-ups resolve against earlier ones, and every
+/// request is the previous request plus new messages (what the server's prefix cache needs).
+#[tokio::test]
+async fn live_session_is_one_append_only_timeline() {
+    let url = start_mock(None).await;
+    let mut a = live_agent(url, None);
+    let mut io = SimIo::live(
+        true,
+        &[
+            "README 열고 뒤로 가서 mac 폴더 열어줘",
+            "뒤로 가서 docs 폴더 열어줘",
+            "메모에 '다 했다' 라고 쓰고 저장해줘",
+        ],
+    );
+    a.run(&mut io, None).await.unwrap();
+    let f = finished(&io);
+    assert_eq!(f.len(), 3, "{f:?}");
+    assert!(f.iter().all(|(ok, _)| *ok), "{f:?}");
+    assert_eq!(io.desktop.browser.path, "/docs");
+    assert_eq!(io.desktop.text, "다 했다");
+
+    let prompts = a.recorded.as_ref().unwrap();
+    assert!(prompts.len() >= 8);
+    for w in prompts.windows(2) {
+        assert!(
+            w[1].messages.starts_with(&w[0].messages),
+            "request is not an extension of the previous one"
+        );
+    }
+    // the Browser screen was sent in full once per navigation at most, never re-sent unchanged
+    let last = prompts.last().unwrap();
+    let all: String = last.messages.iter().map(|m| m.text.as_str()).collect();
+    assert!(all.contains("<said at="));
+    assert!(all.contains("<changes app="), "diffs are used");
+    // speech started before each final utterance -> observe + prefill while "speaking"
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(a.warmups.load(std::sync::atomic::Ordering::SeqCst), 3);
+    // the observation after a screen-changing click waits for the screen to settle
+    assert!(io.events.iter().any(|e| matches!(
+        e,
+        CoreMsg::RequestObservation { settle: true, .. }
+    )));
+}
+
+/// The user grabs the mouse mid-task: nothing more runs, the goal is paused, the session lives on.
+#[tokio::test]
+async fn live_user_takeover_pauses_and_session_continues() {
+    let url = start_mock(None).await;
+    let mut a = live_agent(url, None);
+    let mut io = SimIo::live(
+        true,
+        &["README 열고 뒤로 가서 mac 폴더 열어줘", "메모에 '나중에' 라고 써줘"],
+    );
+    io.takeover_after = Some(2); // after open_app + README
+    a.run(&mut io, None).await.unwrap();
+    let f = finished(&io);
+    assert_eq!(f.len(), 2, "{f:?}");
+    assert!(!f[0].0 && f[0].1.starts_with("paused"), "{f:?}");
+    assert!(f[1].0, "{f:?}");
+    assert_eq!(io.desktop.browser.path, "/README.md", "Back/mac never ran");
+    assert!(io
+        .events
+        .iter()
+        .any(|e| matches!(e, CoreMsg::State { state: LiveState::Paused })));
+    let all: String = a.timeline.messages.iter().map(|m| m.text.as_str()).collect();
+    assert!(all.contains("<user_took_over kind=\"mouse\"/>"));
+}
+
+/// An action with no visible effect shows up as "(no change)"; repeating it is stopped.
+#[tokio::test]
+async fn live_no_change_and_loop_guard() {
+    let url = start_mock(None).await;
+    let mut a = live_agent(url, None);
+    let mut io = SimIo::live(true, &["stuck: keep clicking"]);
+    a.run(&mut io, None).await.unwrap();
+    let f = finished(&io);
+    assert_eq!(f.len(), 1);
+    assert!(!f[0].0 && f[0].1.starts_with("stuck:"), "{f:?}");
+    let all: String = a.timeline.messages.iter().map(|m| m.text.as_str()).collect();
+    assert!(all.contains("(no change)"));
+}
+
+/// A long session is compacted into <memory> and keeps working.
+#[tokio::test]
+async fn live_compaction_keeps_working() {
+    let url = start_mock(None).await;
+    let mut a = live_agent(url, Some(4000));
+    let mut io = SimIo::live(
+        true,
+        &[
+            "README 열어줘",
+            "뒤로 가서 mac 폴더 열어줘",
+            "뒤로 가서 docs 폴더 열어줘",
+            "메모에 '압축' 라고 써줘",
+        ],
+    );
+    a.run(&mut io, None).await.unwrap();
+    let f = finished(&io);
+    assert_eq!(f.len(), 4, "{f:?}");
+    assert!(f.iter().all(|(ok, _)| *ok), "{f:?}");
+    assert!(a.compactions >= 1);
+    let first = &a.timeline.messages[0].text;
+    assert!(first.starts_with("<memory>"), "{first}");
+}

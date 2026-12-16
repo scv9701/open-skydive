@@ -59,6 +59,28 @@ to the Rust core through its environment only. See `docs/PROTOCOL.md` for all `S
   agent alive between voice commands; "New conversation" (or `/reset` in `skydive --interactive`)
   clears it. CLI: repeat `--task`, or `--interactive`.
 
+## Live mode (v0.3): one persistent session
+
+[docs/LIVE.md](docs/LIVE.md) has the reasoning, the protocol and measurements. In short:
+
+- **One append-only timeline** per agent process instead of tasks + chat memory: what the user said,
+  the screen (in full once, then only `<changes>` by stable element id), the actions and their
+  results. Each request is the previous one plus new events, so vLLM's prefix cache covers almost
+  all of it. Measured on `qwen4-35b-a3b`: an 11k-token UI costs 2.0 s to prefill cold and 0.1–0.2 s
+  when only a delta is appended. Editing anything earlier in the prompt throws the whole cache away.
+- **Settle instead of wait**: after a screen-changing action the host waits until the screen stops
+  changing (screen stream when Screen Recording is allowed, else AX polling) and only then observes.
+- **Regions**: observations carry the changed screen regions, and with vision on, crops of them
+  (~100 tokens for 256×128) instead of full screenshots (~1k tokens).
+- **Start before the user finishes**: when speech starts, the core observes and prefills the
+  server cache while the user is still talking.
+- **User takeover**: real mouse/keyboard input (or Stop) pauses the agent; the session lives on.
+- Long sessions are compacted into `<memory>` (finished requests one line each, open ones repeated).
+
+```bash
+core/target/debug/skydive-agent --sim --live --task "메모에 '하나' 라고 써줘" --task "뒤에 ' 둘' 도 붙이고 저장해줘"
+```
+
 ## Real-app robustness
 
 From the first voice runs on a real Mac (Chrome + naver.com):

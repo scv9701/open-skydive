@@ -141,6 +141,79 @@ pub fn request_text(body: &Value) -> String {
     out
 }
 
+/// Live mode (docs/LIVE.md): the newest `<said ...>text</said>` and the text after it.
+pub fn last_said(text: &str) -> Option<(&str, &str)> {
+    let start = text.rfind("<said ")?;
+    let open_end = text[start..].find('>')? + start + 1;
+    let close = text[open_end..].find("</said>")? + open_end;
+    Some((&text[open_end..close], &text[close..]))
+}
+
+/// Live mode: result lines of `<results>` blocks in `text`, newline-joined (the v0.2 history format).
+pub fn live_results(text: &str) -> String {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(i) = rest.find("<results>") {
+        let body_start = i + "<results>".len();
+        let end = rest[body_start..].find("</results>").map_or(rest.len(), |e| e + body_start);
+        out.extend(rest[body_start..end].lines().map(str::trim).filter(|l| !l.is_empty()));
+        rest = &rest[end..];
+    }
+    out.join("\n")
+}
+
+/// Live mode: the current UI, by replaying every `<screen>` (full) and `<changes>` (diff) in order.
+pub fn live_ui(text: &str) -> Option<(String, Vec<Value>)> {
+    let mut app = String::new();
+    let mut ui: Vec<Value> = Vec::new();
+    let mut found = false;
+    let mut rest = text;
+    loop {
+        let s = rest.find("<screen app=\"");
+        let c = rest.find("<changes app=\"");
+        let (i, full) = match (s, c) {
+            (Some(s), Some(c)) => (s.min(c), s < c),
+            (Some(s), None) => (s, true),
+            (None, Some(c)) => (c, false),
+            (None, None) => break,
+        };
+        let tag = if full { "<screen app=\"" } else { "<changes app=\"" };
+        let after = &rest[i + tag.len()..];
+        let Some(q) = after.find('"') else { break };
+        let block_app = &after[..q];
+        let Some(gt) = after.find('>') else { break };
+        let close = if full { "</screen>" } else { "</changes>" };
+        let Some(end) = after[gt + 1..].find(close) else { break };
+        let body = &after[gt + 1..gt + 1 + end];
+        if full {
+            if let Ok(v) = serde_json::from_str::<Vec<Value>>(body) {
+                ui = v;
+                app = block_app.to_string();
+                found = true;
+            }
+        } else if found {
+            for line in body.lines().map(str::trim) {
+                if let Some(j) = line.strip_prefix("+ ") {
+                    if let Ok(v) = serde_json::from_str::<Value>(j) {
+                        ui.push(v);
+                    }
+                } else if let Some(j) = line.strip_prefix("~ ") {
+                    if let Ok(v) = serde_json::from_str::<Value>(j) {
+                        if let Some(e) = ui.iter_mut().find(|e| e["id"] == v["id"]) {
+                            *e = v;
+                        }
+                    }
+                } else if let Some(ids) = line.strip_prefix("- ") {
+                    let gone: Vec<&str> = ids.split_whitespace().collect();
+                    ui.retain(|e| !gone.contains(&e["id"].as_str().unwrap_or("")));
+                }
+            }
+        }
+        rest = &after[gt + 1 + end..];
+    }
+    found.then_some((app, ui))
+}
+
 /// Content of the last `<task>...</task>`.
 pub fn last_task(text: &str) -> Option<&str> {
     let start = text.rfind("<task>")? + "<task>".len();
@@ -205,10 +278,19 @@ fn find_id(ui: &[Value], pred: impl Fn(&Value) -> bool, fallback: &str) -> Strin
 /// Compute the response text (JSON action lines, newline-terminated) for a
 /// prompt containing the core's framing.
 pub fn respond(prompt: &str) -> (Rule, String) {
-    let task = last_task(prompt).unwrap_or("");
-    let (app, ui) = last_ui(prompt).unwrap_or_default();
+    let live = last_said(prompt);
+    let task = live.map(|(t, _)| t).or_else(|| last_task(prompt)).unwrap_or("");
+    let (app, ui) = if live.is_some() {
+        live_ui(prompt).unwrap_or_default()
+    } else {
+        last_ui(prompt).unwrap_or_default()
+    };
+    let history = match live {
+        Some((_, after)) => live_results(after),
+        None => last_history(prompt).to_string(),
+    };
     let (rule, lines) = if is_browser_task(task) {
-        browser(task, &app, &ui, last_history(prompt))
+        browser(task, &app, &ui, &history)
     } else if !app.is_empty() && !app.eq_ignore_ascii_case("notes") {
         (
             Rule::OpenApp,

@@ -159,7 +159,7 @@ impl Agent {
             }
             step += 1;
             seq += 1;
-            io.send(CoreMsg::RequestObservation { seq }).await?;
+            io.send(CoreMsg::request_observation(seq)).await?;
 
             // Wait for the matching observation (interrupts are still accepted).
             let (app, ui, shot, note) = loop {
@@ -179,6 +179,7 @@ impl Agent {
                         ui,
                         screenshot_png_b64,
                         note,
+                        ..
                     })) if s == seq => break (app, ui, screenshot_png_b64, note),
                     Ok(Some(HostMsg::Interrupt { text })) => {
                         apply_interrupt(&mut task, &mut history, &text)
@@ -199,12 +200,7 @@ impl Agent {
             };
             let user = user_message(&task, &app, &ui, &history, note.as_deref(), &previous_tasks);
             let compact = compact_user_message(&user, ui.len());
-            let prompt = Prompt {
-                system: SYSTEM_PROMPT.to_string(),
-                user,
-                screenshot_png_b64: shot,
-                history: past_turns,
-            };
+            let prompt = Prompt::single(SYSTEM_PROMPT.to_string(), user, shot, past_turns);
             let (end, dispatched, sig) = self
                 .run_turn(io, step, prompt, &ui, &mut task, &mut history)
                 .await?;
@@ -372,6 +368,7 @@ impl Agent {
                     t.cancel_stream();
                     t.llm_error = Some(format!("LLM error: {e:#}"));
                 }
+                Ev::Llm(Some(Ok(LlmEvent::Usage { .. }))) => {}
                 Ev::Llm(Some(Ok(LlmEvent::Reasoning(r)))) => {
                     t.ttft.get_or_insert_with(|| ms(t.t0));
                     t.reasoning_chars += r.chars().count();

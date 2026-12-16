@@ -1,5 +1,9 @@
 # open-skydive bridge protocol (v0)
 
+> **v0.3 live mode** (one persistent session, screen diffs, settle, user takeover, warm-up) is
+> specified in [LIVE.md §3](LIVE.md#3-protocol-v03-additions). Everything below still holds; a
+> core switches to live mode on the first `utterance`.
+
 The Swift host (macOS app/CLI) spawns the Rust agent core `skydive-agent` as a
 child process and talks to it over **stdio, newline-delimited JSON (NDJSON)**:
 one JSON object per line, UTF-8, field `type` selects the message.
@@ -75,7 +79,9 @@ start -> request_observation(seq) -> observation
 | `SKYDIVE_MAX_STEPS` | `20` |
 | `SKYDIVE_REOBSERVE_AFTER_NAV` | `1` (`0` disables cutting the batch after a screen-changing action) |
 | `SKYDIVE_MEMORY_TURNS` | `16` earlier turns kept as conversation context |
-| `SKYDIVE_SEND_SCREENSHOT` | unset; `1` sends `screenshot_png_b64` as an image part (vision models only) |
+| `SKYDIVE_SEND_SCREENSHOT` | unset; `1` sends `screenshot_png_b64` (live mode: region `crops`) as image parts (vision models only) |
+| `SKYDIVE_CONTEXT_CHARS` | `120000`: live mode compacts the timeline into `<memory>` past this size |
+| `SKYDIVE_SETTLE_MAX_MS` | `3000`: live mode's longest wait for the screen to settle after a screen-changing action |
 
 ## Prompt framing (core -> LLM) — the mock LLM relies on this
 
